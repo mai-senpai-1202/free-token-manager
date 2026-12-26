@@ -357,3 +357,128 @@ class TestInstall(unittest.TestCase):
             script = f.read()
         self.assertIn(".local/bin", script)
         self.assertIn("chmod +x", script)
+
+
+class TestAuditFixes(unittest.TestCase):
+    """v0.5.0 完整自查修掉的问题，逐项回归。"""
+
+    def _write(self, text):
+        fd, path = tempfile.mkstemp(suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        return path
+
+    def test_corrupt_config_friendly_error_not_traceback(self):
+        for bad in ('not json{', '["list"]', '{"platforms":"oops"}',
+                    '{"platforms":[{"name":"甲","quota":"很多"}]}',
+                    '{"platforms":[{"name":"甲","quota":true}]}',
+                    '{"platforms":[{"name":"甲","quota":-1}]}',
+                    '{"platforms":[{"name":"甲","expires":"昨天"}]}',
+                    '{"platforms":[{"quota":1}]}'):
+            with self.assertRaises(ftm.ConfigError, msg=bad):
+                ftm.load(self._write(bad))
+
+    def test_save_chmods_0600_because_keys_inside(self):
+        path = self._write("{}")
+        ftm.save({"platforms": []}, path)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_ask_candidate_with_unknown_quota(self):
+        # 按速率限流的免费平台没余额数字，填了 key/model 就该能用
+        data = {"platforms": [
+            {"name": "Groq", "quota": None, "expires": None,
+             "api_key": "k", "model": "m"},
+            {"name": "用完的", "quota": 0, "expires": None,
+             "api_key": "k", "model": "m"},
+            {"name": "过期的", "quota": None, "expires": "2026-12-20",
+             "api_key": "k", "model": "m"},
+        ]}
+        self.assertEqual([e["name"] for e in ftm.ask_candidates(data, TODAY)],
+                         ["Groq"])
+
+    def test_remove_and_update_expires(self):
+        path = make_config([])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        ftm.cmd_add("甲", "100", "2027-01-01", path)
+        self.assertIn("model", ftm.load(path)["platforms"][0])
+        self.assertEqual(ftm.cmd_update("甲", "50", path, expires="2027-02-01"), 0)
+        e = ftm.load(path)["platforms"][0]
+        self.assertEqual((e["quota"], e["expires"]), (50, "2027-02-01"))
+        self.assertEqual(ftm.cmd_remove("甲", path), 0)
+        self.assertEqual(ftm.cmd_remove("甲", path), 1)
+        self.assertEqual(ftm.load(path)["platforms"], [])
+
+    def test_fmt_amount_no_trailing_zero(self):
+        self.assertEqual(ftm.fmt_amount(2400000), "240万")
+        self.assertEqual(ftm.fmt_amount(10000), "1万")
+        self.assertEqual(ftm.fmt_amount(123456), "12.3万")
+        self.assertEqual(ftm.fmt_amount(True), "未填")
+
+    def test_parse_balance_rejects_garbage(self):
+        self.assertIsNone(ftm.parse_balance("openrouter",
+                                            {"data": {"limit_remaining": -5}}))
+        self.assertIsNone(ftm.parse_balance("openrouter",
+                                            {"data": {"limit_remaining": True}}))
+        self.assertIsNone(ftm.parse_balance("stepfun", {"balance": "nan"}))
+        self.assertIsNone(ftm.parse_balance("deepseek", "not-a-dict"))
+        # 多币种优先人民币
+        self.assertEqual(ftm.parse_balance("deepseek", {"balance_infos": [
+            {"currency": "USD", "total_balance": "1.00"},
+            {"currency": "CNY", "total_balance": "88.00"}]}), 88.0)
+
+    def test_sync_exit_code_reflects_errors(self):
+        path = make_config([{"name": "DeepSeek", "quota": 5, "api_key": "k"}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        def boom(url, key):
+            raise OSError("down")
+        self.assertEqual(ftm.cmd_sync(path, fetcher=boom), 1)
+        self.assertEqual(ftm.load(path)["platforms"][0]["quota"], 5)
+
+    def test_fetch_json_refuses_plaintext_http_key(self):
+        with self.assertRaises(ValueError):
+            ftm.fetch_json("http://example.com/v1", "secret")
+        with self.assertRaises(ValueError):
+            ftm.fetch_json("ftp://example.com", "secret")
+
+    def test_ask_bad_response_shape(self):
+        entry = {"name": "Groq", "api_key": "k", "model": "m"}
+        with self.assertRaises(ValueError):
+            ftm.ask_entry(entry, "hi", fetcher=lambda *a, **k: {"choices": []})
+        with self.assertRaises(ValueError):
+            ftm.ask_entry(entry, "hi", fetcher=lambda *a, **k: {
+                "choices": [{"message": {"content": None}}]})
+
+    def test_usage_log_capped(self):
+        data = {"usage_log": [{"platform": "旧"}] * 1500}
+        ftm.record_usage(data, {"name": "甲", "model": "m"}, None)
+        self.assertEqual(len(data["usage_log"]), 1000)
+
+    def test_main_help_version_and_bad_args(self):
+        self.assertEqual(ftm.main(["--help"]), 0)
+        self.assertEqual(ftm.main(["--version"]), 0)
+        self.assertEqual(ftm.main(["web", "99999"]), 2)
+        self.assertEqual(ftm.main(["web", "abc"]), 2)
+        self.assertEqual(ftm.main(["remind", "abc"]), 2)
+        self.assertEqual(ftm.main(["list", "extra"]), 2)
+        self.assertEqual(ftm.main(["boguscmd"]), 2)
+
+    def test_render_html_carries_csrf_token(self):
+        data = {"platforms": [{"name": "甲", "quota": 1, "expires": None}]}
+        self.assertIn('name="token" value="tok123"',
+                      ftm.render_html(data, TODAY, token="tok123"))
+
+    def test_chat_clear(self):
+        path = make_config([{"name": "Groq", "quota": None, "expires": None,
+                             "api_key": "k", "model": "m"}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        seen = []
+        def fake(url, key, payload=None):
+            seen.append([m["content"] for m in payload["messages"]])
+            return {"choices": [{"message": {"content": "答"}}]}
+        inputs = iter(["第一问", "/clear", "第二问", "/exit"])
+        rc = ftm.cmd_chat(path, TODAY, fetcher=fake,
+                          input_fn=lambda prompt="": next(inputs),
+                          print_fn=lambda *a: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[-1], ["第二问"])  # 清空后不带旧上下文

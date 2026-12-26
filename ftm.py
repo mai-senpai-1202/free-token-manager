@@ -13,7 +13,8 @@
   python3 ftm.py stats                用量统计（ask/chat 记录汇总）
   python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
-  python3 ftm.py update 名称 额度      更新剩余额度
+  python3 ftm.py update 名称 额度 [到期日]  更新剩余额度（可顺带改到期日，- 表示未知）
+  python3 ftm.py remove 名称          删除条目
   python3 ftm.py pick                 推荐下一个用哪个平台（先用快过期的）
   python3 ftm.py remind [天数] [--quiet] [--webhook]
                                       N 天内过期提醒，默认 3 天；--quiet 没提醒时不输出（适合定时任务）；
@@ -24,12 +25,19 @@ import html
 import json
 import math
 import os
+import secrets
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "0.5.0"
+
+
+class ConfigError(Exception):
+    """config.json 损坏或结构不对：报人话，不甩 traceback，也不覆盖原文件。"""
 
 def default_config_path():
     """配置文件位置：FTM_CONFIG 环境变量优先；脚本旁已有 config.json 就用它
@@ -113,6 +121,10 @@ PROVIDERS = {
     "novita": {"keywords": ["novita"],
                "balance_url": "https://api.novita.ai/openapi/v1/billing/balance/detail",
                "base_url": "https://api.novita.ai/openai/v1", "unit": "USD"},
+    # Cloudflare Workers AI 的接口地址带账号 ID，没有统一地址：
+    # 认出平台是为了给清楚提示，base_url 需用户按自己账号填。
+    "cloudflare": {"keywords": ["cloudflare"], "balance_url": "",
+                   "base_url": "", "unit": ""},
 }
 
 
@@ -128,21 +140,76 @@ def provider_of(entry):
     return None
 
 
+def _validate_config(data, path):
+    """结构校验：手改 config.json 改错时给出人话定位，而不是 traceback。"""
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path} 内容不对：最外层应该是 {{...}} 对象。"
+                          "改好或删掉它重新 ftm init（删前先备份，里面有密钥）。")
+    platforms = data.setdefault("platforms", [])
+    if not isinstance(platforms, list):
+        raise ConfigError(f"{path} 里 platforms 应该是 [...] 列表。")
+    if "webhook_url" in data and not isinstance(data["webhook_url"], str):
+        raise ConfigError(f"{path} 里 webhook_url 应该是字符串。")
+    if "usage_log" in data and not isinstance(data["usage_log"], list):
+        raise ConfigError(f"{path} 里 usage_log 应该是 [...] 列表。")
+    for i, e in enumerate(platforms):
+        where = f"{path} 第 {i + 1} 个平台"
+        if not isinstance(e, dict):
+            raise ConfigError(f"{where} 应该是 {{...}} 对象。")
+        if not isinstance(e.get("name"), str) or not e["name"].strip():
+            raise ConfigError(f"{where} 缺 name（平台名）。")
+        where = f"{path} 里「{e['name']}」"
+        q = e.get("quota")
+        if q is not None and (isinstance(q, bool)
+                              or not isinstance(q, (int, float))
+                              or not math.isfinite(q) or q < 0):
+            raise ConfigError(f"{where} 的 quota 应该是非负数字或 null，收到 {q!r}。")
+        exp = e.get("expires")
+        if exp is not None:
+            if not isinstance(exp, str):
+                raise ConfigError(f"{where} 的 expires 应该是 YYYY-MM-DD 或 null。")
+            try:
+                datetime.strptime(exp, "%Y-%m-%d")
+            except ValueError:
+                raise ConfigError(
+                    f"{where} 的 expires 日期格式不对：{exp!r}，应为 YYYY-MM-DD。")
+        for field in ("api_key", "model", "unit", "base_url", "provider", "note"):
+            if field in e and e[field] is not None and not isinstance(e[field], str):
+                raise ConfigError(f"{where} 的 {field} 应该是字符串。")
+    return data
+
+
 def load(path=CONFIG):
     if not os.path.exists(path):
         return {"platforms": []}
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    data.setdefault("platforms", [])
-    return data
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(
+            f"{path} 不是合法 JSON（第 {exc.lineno} 行第 {exc.colno} 列：{exc.msg}）。"
+            "改好那一行再跑；不要直接删，里面可能有你的密钥。")
+    except OSError as exc:
+        raise ConfigError(f"读不了 {path}：{exc}")
+    return _validate_config(data, path)
 
 
 def save(data, path=CONFIG):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    # config.json 里有 api_key：临时文件先收紧到 0600 再替换，避免同机其他用户可读
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     os.replace(tmp, path)
 
 
@@ -150,7 +217,10 @@ def parse_quota(s):
     """额度必须是非负有限数字；'-' 表示未填。"""
     if s == "-":
         return None
-    q = float(s)
+    try:
+        q = float(s)
+    except (TypeError, ValueError):
+        raise ValueError(f"额度应该是数字（或 - 表示未填），收到 {s!r}")
     if not math.isfinite(q) or q < 0:
         raise ValueError(f"额度必须是非负数字，收到 {s!r}")
     return int(q) if q == int(q) else q
@@ -159,7 +229,10 @@ def parse_quota(s):
 def parse_date(s):
     if not s or s == "-":
         return None
-    return datetime.strptime(s, "%Y-%m-%d").date()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise ValueError(f"到期日格式应为 YYYY-MM-DD（或 - 表示未知），收到 {s!r}")
 
 
 def days_left(entry, today=None):
@@ -170,10 +243,11 @@ def days_left(entry, today=None):
 
 
 def fmt_amount(v):
-    if v is None or v == "":
+    if v is None or v == "" or isinstance(v, bool):
         return "未填"
     if isinstance(v, (int, float)) and v >= 10000:
-        return f"{v / 10000:.1f}万"
+        text = f"{v / 10000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}万"
     return str(v)
 
 
@@ -231,7 +305,8 @@ def cmd_list(path=CONFIG, today=None):
     for unit in sorted(groups, key=lambda u: (u == "未标注单位", u)):
         members = groups[unit]
         total = sum(e["quota"] for e in members
-                    if isinstance(e.get("quota"), (int, float)))
+                    if isinstance(e.get("quota"), (int, float))
+                    and not isinstance(e.get("quota"), bool))
         print(f"\n【{unit}】共 {len(members)} 个平台，已填额度合计 {fmt_amount(total)} {unit}"
               if unit != "未标注单位" else
               f"\n【未标注单位】共 {len(members)} 个平台（额度单位不明，不合计）")
@@ -253,22 +328,42 @@ def cmd_add(name, quota, expires, path=CONFIG):
             return 1
     q = parse_quota(quota)
     parse_date(expires)  # 校验格式
-    data["platforms"].append({"name": name, "quota": q, "expires": None if expires == "-" else expires, "api_key": "", "note": ""})
+    data["platforms"].append({"name": name, "quota": q,
+                              "expires": None if expires == "-" else expires,
+                              "api_key": "", "model": "", "note": ""})
     save(data, path)
     print(f"已添加 {name}：额度 {fmt_amount(q)}，到期 {expires}")
     return 0
 
 
-def cmd_update(name, quota, path=CONFIG):
+def cmd_update(name, quota, path=CONFIG, expires=None):
+    q = parse_quota(quota)
+    if expires is not None:
+        parse_date(expires)  # 校验格式
     data = load(path)
     for e in data["platforms"]:
         if e.get("name") == name:
-            e["quota"] = parse_quota(quota)
+            e["quota"] = q
+            if expires is not None:
+                e["expires"] = None if expires == "-" else expires
             save(data, path)
-            print(f"已更新 {name}：剩余额度 {fmt_amount(e['quota'])}")
+            print(f"已更新 {name}：剩余额度 {fmt_amount(e['quota'])}"
+                  + (f"，到期 {expires}" if expires is not None else ""))
             return 0
     print(f"没找到「{name}」，先用 add 添加。")
     return 1
+
+
+def cmd_remove(name, path=CONFIG):
+    data = load(path)
+    before = len(data["platforms"])
+    data["platforms"] = [e for e in data["platforms"] if e.get("name") != name]
+    if len(data["platforms"]) == before:
+        print(f"没找到「{name}」。")
+        return 1
+    save(data, path)
+    print(f"已删除 {name}。")
+    return 0
 
 
 def pick(data, today=None):
@@ -328,7 +423,7 @@ def post_webhook(url, text, timeout=15):
     req = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        resp.read()
+        resp.read(65536)  # 只确认送达，不把对方响应整包读进内存
     return True
 
 
@@ -356,46 +451,72 @@ def cmd_remind(path=CONFIG, today=None, within=3, quiet=False,
     return 0
 
 
+class _StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """重定向到别的域名时摘掉 Authorization，避免密钥被带去第三方。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and \
+                urllib.parse.urlparse(newurl).netloc != \
+                urllib.parse.urlparse(req.full_url).netloc:
+            new_req.remove_header("Authorization")
+        return new_req
+
+
 def fetch_json(url, api_key, payload=None, timeout=20):
-    """带 Bearer 密钥请求 JSON。payload 为 None 时 GET，否则 POST。"""
+    """带 Bearer 密钥请求 JSON。payload 为 None 时 GET，否则 POST。
+    密钥只走 https（本机 localhost 调试除外），拒绝明文 http 把密钥裸发出去。"""
+    parsed = urllib.parse.urlparse(url)
+    local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
+        raise ValueError(f"接口地址必须是 https（本机调试可用 http://127.0.0.1），收到 {url!r}")
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=body, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    opener = urllib.request.build_opener(_StripAuthRedirect)
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("平台响应过大（超过 4MB），已放弃解析")
+    return json.loads(raw.decode("utf-8"))
 
 
 def parse_balance(provider, data):
-    """从各平台查余额接口的返回里取剩余额度，取不到返回 None（不编造）。"""
+    """从各平台查余额接口的返回里取剩余额度，取不到返回 None（不编造）。
+    负数、NaN、无穷大、布尔值一律当没取到，不写坏额度。"""
+    if not isinstance(data, dict):
+        return None
     try:
+        v = None
         if provider == "openrouter":
-            d = data.get("data") or {}
-            v = d.get("limit_remaining")
-            return float(v) if v is not None else None
-        if provider == "deepseek":
+            v = (data.get("data") or {}).get("limit_remaining")
+        elif provider == "deepseek":
             infos = data.get("balance_infos") or []
-            if infos:
-                return float(infos[0]["total_balance"])
-            return None
-        if provider == "siliconflow":
+            # 多币种时优先人民币那条，避免把美元余额标成 CNY
+            chosen = next((i for i in infos if isinstance(i, dict)
+                           and i.get("currency") == "CNY"),
+                          infos[0] if infos else None)
+            v = chosen.get("total_balance") if isinstance(chosen, dict) else None
+        elif provider == "siliconflow":
             d = data.get("data") or {}
             v = d.get("totalBalance", d.get("balance"))
-            return float(v) if v is not None else None
-        if provider == "moonshot":
-            d = data.get("data") or {}
-            v = d.get("available_balance")
-            return float(v) if v is not None else None
-        if provider == "stepfun":
+        elif provider == "moonshot":
+            v = (data.get("data") or {}).get("available_balance")
+        elif provider == "stepfun":
             v = data.get("balance")
-            return float(v) if v is not None else None
-        if provider == "novita":
+        elif provider == "novita":
             # 官方文档：金额是字符串，单位 1/10000 USD
-            v = data.get("availableBalance")
-            return float(v) / 10000 if v is not None else None
-    except (TypeError, ValueError, KeyError):
+            raw = data.get("availableBalance")
+            v = float(raw) / 10000 if raw is not None else None
+        if v is None or isinstance(v, bool):
+            return None
+        balance = float(v)
+    except (TypeError, ValueError, KeyError, AttributeError):
         return None
-    return None
+    if not math.isfinite(balance) or balance < 0:
+        return None
+    return balance
 
 
 def sync_entry(entry, fetcher=fetch_json):
@@ -423,16 +544,18 @@ def cmd_sync(path=CONFIG, fetcher=fetch_json):
     if not data["platforms"]:
         print("还没有条目。先运行 python3 ftm.py init。")
         return 0
-    ok = 0
+    ok = errors = 0
     for e in data["platforms"]:
         state, msg = sync_entry(e, fetcher)
         mark = {"ok": "✓", "skip": "-", "error": "✗"}[state]
         print(f"{mark} {e.get('name','')}：{msg}")
         ok += state == "ok"
+        errors += state == "error"
     if ok:
         save(data, path)
-    print(f"同步完成：{ok} 个平台更新了余额。")
-    return 0
+    print(f"同步完成：{ok} 个平台更新了余额"
+          + (f"，{errors} 个查询失败。" if errors else "。"))
+    return 1 if errors else 0  # 定时任务能靠退出码发现失败
 
 
 def ask_messages(entry, messages, fetcher=fetch_json):
@@ -447,7 +570,12 @@ def ask_messages(entry, messages, fetcher=fetch_json):
         raise ValueError(f"「{entry.get('name')}」没填 model（模型名）")
     data = fetcher(base.rstrip("/") + "/chat/completions", entry["api_key"],
                    {"model": entry["model"], "messages": list(messages)})
-    content = data["choices"][0]["message"]["content"]
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError(f"「{entry.get('name')}」返回格式不对，没找到回复内容")
+    if not isinstance(content, str) or not content:
+        raise ValueError(f"「{entry.get('name')}」返回了空回复")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
     return content, usage
 
@@ -458,14 +586,17 @@ def ask_entry(entry, question, fetcher=fetch_json):
 
 
 def ask_candidates(data, today=None):
-    """能调用的平台按先过期顺序排好：有额度、未过期、填了 api_key 和 model。"""
+    """能调用的平台按先过期顺序排好：填了 api_key 和 model、未过期、额度没用完。
+    额度未填（None）也算能用——很多免费平台按速率限流、没有余额数字，
+    不能因为没填额度就把它们排除；同到期日时已知额度的排前面。"""
     cands = [e for e in data["platforms"]
-             if e.get("api_key") and e.get("model") and e.get("quota")
+             if e.get("api_key") and e.get("model")
+             and e.get("quota") != 0
              and (days_left(e, today) is None or days_left(e, today) >= 0)]
     def key(e):
         left = days_left(e, today)
         return (left is None, left if left is not None else 0,
-                -(e.get("quota") or 0))
+                e.get("quota") is None, -(e.get("quota") or 0))
     return sorted(cands, key=key)
 
 
@@ -482,7 +613,9 @@ def record_usage(data, entry, usage):
         if rec["total_tokens"] is None and rec["prompt_tokens"] is not None \
                 and rec["completion_tokens"] is not None:
             rec["total_tokens"] = rec["prompt_tokens"] + rec["completion_tokens"]
-    data.setdefault("usage_log", []).append(rec)
+    log = data.setdefault("usage_log", [])
+    log.append(rec)
+    del log[:-1000]  # 只留最近 1000 条，别让 config.json 无限长大
     return rec
 
 
@@ -491,7 +624,7 @@ def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json):
     cands = ask_candidates(data, today)
     if not cands:
         print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
-              "并确保它有额度、没过期。")
+              "并确保它额度没用完、没过期。")
         return 1
     failures = []
     for e in cands:
@@ -532,10 +665,10 @@ def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
     data = load(path)
     if not ask_candidates(data, today):
         print_fn("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
-                 "并确保它有额度、没过期。")
+                 "并确保它额度没用完、没过期。")
         return 1
     print_fn("连续对话开始：按先过期顺序用免费额度，失败自动换家、上下文不丢。"
-             "输入 /exit 或 /quit 退出。")
+             "输入 /clear 清空上下文，/exit 或 /quit 退出。")
     messages = []
     while True:
         try:
@@ -547,6 +680,10 @@ def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
             continue
         if line in ("/exit", "/quit", "退出"):
             break
+        if line == "/clear":
+            messages = []
+            print_fn("上下文已清空。")
+            continue
         messages.append({"role": "user", "content": line})
         content, used = chat_turn(data, messages, today, fetcher)
         if content is None:
@@ -569,18 +706,21 @@ def cmd_stats(path=CONFIG):
         return 0
     by = {}
     for r in log:
-        b = by.setdefault(r.get("platform", "?"),
+        if not isinstance(r, dict):
+            continue
+        b = by.setdefault(str(r.get("platform", "?")),
                           {"calls": 0, "total": 0, "unknown": 0})
         b["calls"] += 1
-        if r.get("total_tokens") is None:
-            b["unknown"] += 1
+        total = r.get("total_tokens")
+        if isinstance(total, (int, float)) and not isinstance(total, bool):
+            b["total"] += int(total)
         else:
-            b["total"] += r["total_tokens"]
+            b["unknown"] += 1
     print(f"{'平台':<24}{'调用次数':<10}{'总 token':<12}未知用量次数")
     print("-" * 60)
     for name, b in sorted(by.items(), key=lambda kv: -kv[1]["calls"]):
         print(f"{name:<24}{b['calls']:<10}{b['total']:<12}{b['unknown']}")
-    last = log[-1]
+    last = next((r for r in reversed(log) if isinstance(r, dict)), {})
     print(f"\n最近一次：{last.get('time')} {last.get('platform')} "
           f"total_tokens={last.get('total_tokens') if last.get('total_tokens') is not None else '未知'}")
     return 0
@@ -604,7 +744,7 @@ def apply_web_update(data, form):
     return rows[idx]
 
 
-def render_html(data, today=None, message=""):
+def render_html(data, today=None, message="", token=""):
     order = sorted(range(len(data["platforms"])),
                    key=lambda i: (days_left(data["platforms"][i], today) is None,
                                   days_left(data["platforms"][i], today) or 0))
@@ -620,6 +760,7 @@ def render_html(data, today=None, message=""):
         trs.append(
             f'<tr class="{cls}"><td>{html.escape(str(e.get("name","")))}</td>'
             f'<td><form method="post">'
+            f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
             f'<input type="hidden" name="idx" value="{i}">'
             f'<input name="quota" value="{quota_val}" size="10">{unit} '
             f'<input name="expires" value="{expires_val}" size="10" placeholder="YYYY-MM-DD"> '
@@ -642,34 +783,82 @@ def render_html(data, today=None, message=""):
 
 
 def cmd_web(port=8765, path=CONFIG):
+    if not 1 <= port <= 65535:
+        print(f"端口不对：{port}，应在 1-65535 之间。")
+        return 2
+    # 每次启动生成随机 token 埋进表单：别的网站跨站 POST 到 127.0.0.1
+    # 拿不到 token，改不了额度（CSRF 防护）；Host 校验挡 DNS rebinding。
+    token = secrets.token_urlsafe(24)
+
     class Handler(BaseHTTPRequestHandler):
         def _send(self, body_text, code=200):
             body = body_text.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _host_ok(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            return host in ("127.0.0.1", "localhost", "[::1]")
 
         def do_GET(self):
-            self._send(render_html(load(path)))
+            if not self._host_ok():
+                self._send("forbidden", 403)
+                return
+            if urllib.parse.urlparse(self.path).path != "/":
+                self._send("not found", 404)
+                return
+            try:
+                self._send(render_html(load(path), token=token))
+            except ConfigError as exc:
+                self._send(html.escape(str(exc)), 500)
 
         def do_POST(self):
+            if not self._host_ok():
+                self._send("forbidden", 403)
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 <= length <= 65536:
+                self._send("request too large", 413)
+                return
+            try:
                 form = urllib.parse.parse_qs(
                     self.rfile.read(length).decode("utf-8"))
+                if not secrets.compare_digest(form.get("token", [""])[0], token):
+                    self._send("forbidden", 403)
+                    return
                 data = load(path)
                 entry = apply_web_update(data, form)
                 save(data, path)
-                self._send(render_html(data, message=f"已保存 {entry.get('name','')}"))
-            except (ValueError, KeyError) as exc:
-                self._send(render_html(load(path), message=f"保存失败：{exc}"), 400)
+                self._send(render_html(data, token=token,
+                                       message=f"已保存 {entry.get('name','')}"))
+            except (ValueError, KeyError, ConfigError) as exc:
+                try:
+                    page = render_html(load(path), token=token,
+                                       message=f"保存失败：{exc}")
+                except ConfigError:
+                    page = html.escape(f"保存失败：{exc}")
+                self._send(page, 400)
 
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", port), Handler)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        print(f"看板启动失败（端口 {port} 可能被占用）：{exc}")
+        return 1
+    server.daemon_threads = True
     print(f"看板在 http://127.0.0.1:{port} （只绑本机，Ctrl+C 退出）")
     try:
         server.serve_forever()
@@ -680,41 +869,63 @@ def cmd_web(port=8765, path=CONFIG):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv:
+    if not argv or argv[0] in ("help", "-h", "--help"):
         print(__doc__)
+        return 0
+    if argv[0] in ("--version", "-V", "version"):
+        print(f"free-token-manager {VERSION}")
         return 0
     cmd, args = argv[0], argv[1:]
     try:
-        if cmd == "init":
+        if cmd == "init" and not args:
             return cmd_init()
-        if cmd == "list":
+        if cmd == "list" and not args:
             return cmd_list()
         if cmd == "add" and len(args) == 3:
             return cmd_add(*args)
-        if cmd == "update" and len(args) == 2:
-            return cmd_update(*args)
-        if cmd == "pick":
+        if cmd == "update" and len(args) in (2, 3):
+            return cmd_update(args[0], args[1],
+                              expires=args[2] if len(args) == 3 else None)
+        if cmd == "remove" and len(args) == 1:
+            return cmd_remove(*args)
+        if cmd == "pick" and not args:
             return cmd_pick()
         if cmd == "remind":
             days = [a for a in args if not a.startswith("--")]
             flags = {a for a in args if a.startswith("--")}
             if len(days) <= 1 and flags <= {"--quiet", "--webhook"}:
-                return cmd_remind(within=int(days[0]) if days else 3,
+                try:
+                    within = int(days[0]) if days else 3
+                except ValueError:
+                    print(f"参数不对：天数应该是整数，收到 {days[0]!r}")
+                    return 2
+                return cmd_remind(within=within,
                                   quiet="--quiet" in flags,
                                   webhook="--webhook" in flags)
-        if cmd == "sync":
+        if cmd == "sync" and not args:
             return cmd_sync()
         if cmd == "ask" and args:
             return cmd_ask(" ".join(args))
         if cmd == "chat" and not args:
             return cmd_chat()
-        if cmd == "stats":
+        if cmd == "stats" and not args:
             return cmd_stats()
         if cmd == "web" and len(args) <= 1:
-            return cmd_web(port=int(args[0]) if args else 8765)
+            try:
+                port = int(args[0]) if args else 8765
+            except ValueError:
+                print(f"参数不对：端口应该是整数，收到 {args[0]!r}")
+                return 2
+            return cmd_web(port=port)
+    except ConfigError as exc:
+        print(str(exc))
+        return 2
     except ValueError as exc:
         print(f"参数不对：{exc}")
         return 2
+    except BrokenPipeError:
+        return 0
+    print("没看懂这个命令：" + " ".join(argv) + "\n")
     print(__doc__)
     return 2
 

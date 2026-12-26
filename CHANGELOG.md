@@ -1,5 +1,17 @@
 # 更新日志
 
+## 2026-12-26 · v0.5.0（完整自查）
+
+- 损坏的 config.json 不再甩 traceback：JSON 语法错、结构错、额度写成字符串/负数、日期格式错，都报人话并指出哪条哪字段，不覆盖原文件
+- 网页看板安全：表单加随机 token 防跨站提交（CSRF）改额度，校验 Host 防 DNS rebinding，请求体大小上限，未知路径 404
+- 密钥安全：config.json 保存权限收紧 0600；接口地址强制 https（本机调试除外），重定向跨域名自动摘掉密钥；响应大小上限
+- `ask`/`chat` 不再要求填额度：按速率限流、没余额数字的平台（Groq 等）填了 api_key 和 model 就能用
+- 新增 `remove` 删条目；`update` 可顺带改到期日；`--help` / `--version`；参数写错报人话（端口、天数、未知命令）
+- `sync` 有平台查询失败时退出码为 1，定时任务能发现；余额解析拒绝负数/NaN/布尔，DeepSeek 多币种优先人民币
+- 用量记录只留最近 1000 条；`chat` 加 `/clear` 清空上下文；额度显示 240万 不再是 240.0万
+- README 示例与实际输出对齐，补配置文件字段说明与 Windows 用法
+- 单元测试增至 38 个
+
 ## 2026-12-26 · v0.4.0
 
 - 一键安装：`install.sh` 把 ftm 装到 ~/.local/bin，装完直接敲 `ftm`；配置默认放 ~/.config/free-token-manager/config.json（脚本旁已有 config.json 时仍用旧位置，FTM_CONFIG 可覆盖）
