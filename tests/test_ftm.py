@@ -482,3 +482,107 @@ class TestAuditFixes(unittest.TestCase):
                           print_fn=lambda *a: None)
         self.assertEqual(rc, 0)
         self.assertEqual(seen[-1], ["第二问"])  # 清空后不带旧上下文
+
+
+class TestV060(unittest.TestCase):
+    def test_sse_parse(self):
+        self.assertEqual(ftm.parse_sse_line(
+            'data: {"choices":[{"delta":{"content":"你"}}]}'), ("你", None))
+        self.assertEqual(ftm.parse_sse_line("data: [DONE]"), ("", None))
+        self.assertIsNone(ftm.parse_sse_line(": keepalive"))
+        text, usage = ftm.parse_sse_line(
+            'data: {"choices":[],"usage":{"total_tokens":9}}')
+        self.assertEqual((text, usage["total_tokens"]), ("", 9))
+
+    def test_stream_ask_and_failover_before_first_token(self):
+        path = make_config([
+            {"name": "DeepSeek", "quota": 10, "expires": "2026-12-27",
+             "api_key": "k2", "model": "m2", "tier": 2},
+            {"name": "OpenRouter", "quota": 10, "expires": "2027-06-01",
+             "api_key": "k1", "model": "m1", "tier": 2}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        def streamer(url, key, payload=None):
+            if "deepseek" in url:
+                raise OSError("down")
+            yield ("你", None)
+            yield ("好", {"total_tokens": 5})
+        out = []
+        rc = ftm.cmd_ask("hi", path, TODAY, stream=True,
+                         streamer=streamer, out=out.append)
+        self.assertEqual(rc, 0)
+        self.assertIn("你好", "".join(out))
+        self.assertEqual(ftm.load(path)["usage_log"][0]["total_tokens"], 5)
+
+    def test_stream_interrupted_no_retry(self):
+        path = make_config([
+            {"name": "DeepSeek", "quota": 10, "expires": "2026-12-27",
+             "api_key": "k2", "model": "m2"},
+            {"name": "OpenRouter", "quota": 10, "expires": "2027-06-01",
+             "api_key": "k1", "model": "m1"}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        calls = []
+        def streamer(url, key, payload=None):
+            calls.append(url)
+            yield ("半截", None)
+            raise OSError("cut")
+        out = []
+        rc = ftm.cmd_ask("hi", path, TODAY, stream=True,
+                         streamer=streamer, out=out.append)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(calls), 1)  # 已出字不换家重答
+        self.assertIn("半截", "".join(out))
+
+    def test_difficulty_and_tier_order(self):
+        self.assertEqual(ftm.estimate_difficulty("你好"), "easy")
+        self.assertEqual(ftm.estimate_difficulty("请证明这个数学定理"), "hard")
+        data = {"platforms": [
+            {"name": "强", "quota": 1, "expires": "2026-12-27",
+             "api_key": "k", "model": "m", "tier": 3},
+            {"name": "便宜", "quota": 1, "expires": "2027-06-01",
+             "api_key": "k", "model": "m", "tier": 1}]}
+        self.assertEqual(ftm.ask_candidates(data, TODAY, "easy")[0]["name"], "便宜")
+        self.assertEqual(ftm.ask_candidates(data, TODAY, "hard")[0]["name"], "强")
+        self.assertEqual(ftm.ask_candidates(data, TODAY)[0]["name"], "强")  # 默认先过期
+
+    def test_stats_week_filters(self):
+        path = make_config([])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        data = ftm.load(path)
+        data["usage_log"] = [
+            {"time": "2026-12-01T10:00:00", "platform": "旧", "total_tokens": 100},
+            {"time": "2026-12-25T10:00:00", "platform": "新", "total_tokens": 7}]
+        ftm.save(data, path)
+        self.assertEqual(ftm.cmd_stats(path, week=True, today=TODAY), 0)
+        self.assertEqual(ftm.cmd_stats(path), 0)
+
+    def test_trim_messages(self):
+        msgs = [{"role": "system", "content": "s"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": str(i)}
+            for i in range(30)]
+        trimmed = ftm.trim_messages(msgs, max_messages=10, max_chars=10000)
+        self.assertEqual(trimmed[0]["role"], "system")
+        self.assertLessEqual(len(trimmed), 11)
+        self.assertEqual(trimmed[-1]["content"], "29")
+        big = [{"role": "user", "content": "x" * 5000},
+               {"role": "assistant", "content": "y" * 5000},
+               {"role": "user", "content": "问"}]
+        self.assertEqual(ftm.trim_messages(big, max_chars=100),
+                         [{"role": "user", "content": "问"}])
+
+    def test_update_config_merges_fresh(self):
+        path = make_config([{"name": "甲", "quota": 1, "expires": None}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        # 模拟 web 先改额度，命令行再合并用量，两边都不丢
+        ftm.update_config(path, lambda d: d["platforms"][0].update(quota=42))
+        ftm.update_config(path, lambda d: ftm.record_usage(
+            d, {"name": "甲", "model": "m"}, {"total_tokens": 3}))
+        data = ftm.load(path)
+        self.assertEqual(data["platforms"][0]["quota"], 42)
+        self.assertEqual(data["usage_log"][0]["total_tokens"], 3)
+
+    def test_tier_validation_and_template_notes(self):
+        path = make_config([{"name": "甲", "tier": 9}])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        with self.assertRaises(ftm.ConfigError):
+            ftm.load(path)
+        self.assertIn("Cerebras", ftm.TEMPLATE_NOTES)

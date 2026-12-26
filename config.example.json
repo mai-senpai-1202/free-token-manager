@@ -7,7 +7,8 @@
       "expires": "2026-12-28",
       "api_key": "",
       "model": "",
-      "note": "假数据示例"
+      "note": "假数据示例",
+      "tier": 2
     },
     {
       "name": "OpenRouter",
@@ -15,7 +16,8 @@
       "expires": null,
       "api_key": "",
       "model": "",
-      "note": "把 api_key 和 model 填上（只存本地）；sync 可自动查余额，ask 可直接调用。quota 填 null 表示未填，ask 照样能用"
+      "note": "把 api_key 和 model 填上（只存本地）；sync 可自动查余额，ask 可直接调用。quota 填 null 表示未填，ask 照样能用",
+      "tier": 2
     }
   ]
 }

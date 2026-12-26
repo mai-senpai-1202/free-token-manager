@@ -8,9 +8,10 @@
 用法:
   python3 ftm.py list                 看板：额度、到期倒数、快过期警告
   python3 ftm.py sync                 自动查余额（有公开接口的平台）
-  python3 ftm.py ask "问题"           用先过期的平台问模型，失败自动换下一家
-  python3 ftm.py chat                 连续对话（多轮上下文，失败换家不丢上下文，/exit 退出）
-  python3 ftm.py stats                用量统计（ask/chat 记录汇总）
+  python3 ftm.py ask "问题"           流式回答；按难度选平台（简单优先便宜/快过期，难题优先强模型 tier），
+                                      失败自动换下一家；--hard/--easy 手动指定难度，--no-stream 关流式
+  python3 ftm.py chat                 连续对话（流式、多轮上下文自动截断，失败换家不丢上下文，/exit 退出）
+  python3 ftm.py stats [--week]       用量统计（--week 只看最近 7 天）
   python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
   python3 ftm.py update 名称 额度 [到期日]  更新剩余额度（可顺带改到期日，- 表示未知）
@@ -21,6 +22,7 @@
                                       --webhook 把提醒发到 config.json 里自填的 webhook_url（默认空=不发）
   python3 ftm.py init                 生成带常见平台模板的 config.json
 """
+import contextlib
 import html
 import json
 import math
@@ -30,10 +32,53 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
+
+
+try:
+    import fcntl
+except ImportError:  # Windows 没有 fcntl，退化为进程内锁
+    fcntl = None
+
+import threading
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
+_LOCK_DEPTHS = threading.local()
+
+
+def _thread_lock(path):
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(os.path.abspath(path), threading.RLock())
+
+
+@contextlib.contextmanager
+def config_lock(path):
+    """config.json 跨进程文件锁：web 看板与命令行同时改不会互相覆盖。
+    同进程可重入（RLock + 线程本地深度计数，避免 flock 自锁死）。"""
+    key = os.path.abspath(path)
+    lock = _thread_lock(path)
+    lock.acquire()
+    depths = getattr(_LOCK_DEPTHS, "depths", None)
+    if depths is None:
+        depths = _LOCK_DEPTHS.depths = {}
+    fd = None
+    try:
+        if fcntl is not None and depths.get(key, 0) == 0:
+            parent = os.path.dirname(key)
+            os.makedirs(parent, exist_ok=True)
+            fd = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        depths[key] = depths.get(key, 0) + 1
+        yield
+    finally:
+        depths[key] -= 1
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+        lock.release()
 
 
 class ConfigError(Exception):
@@ -57,6 +102,9 @@ CONFIG = default_config_path()
 
 # 常见有免费额度的平台模板。额度与到期日留空，由用户按自己账号填写。
 # 本项目不编造各平台赠送数字，以各平台官网为准。
+# 2026-12-26 核查备注：Cerebras 现为需绑支付方式的一次性试用、非长期免费层；
+# DeepSeek 官方未公布新人赠额（以账号实际赠送余额为准）；其余平台免费政策
+# （免费层/新人额度/零费率模型）仍在，但规则常变，领取前看官网与控制台。
 TEMPLATES = [
     "ModelScope 魔搭",
     "Alibaba Bailian 百炼",
@@ -72,6 +120,11 @@ TEMPLATES = [
     "StepFun 阶跃星辰",
     "Novita AI",
 ]
+
+TEMPLATE_NOTES = {
+    "Cerebras": "2026-12-26 核查：一次性试用（需绑支付方式），非长期免费层，以官网为准",
+    "DeepSeek": "2026-12-26 核查：官方未公布新人赠额，以账号实际赠送余额为准",
+}
 
 # 已知平台的接口信息。balance_url 为公开的查余额接口（没有的平台留空，
 # sync 会如实跳过）；base_url 为 OpenAI 兼容接口地址，供 ask 调用。
@@ -173,6 +226,11 @@ def _validate_config(data, path):
             except ValueError:
                 raise ConfigError(
                     f"{where} 的 expires 日期格式不对：{exp!r}，应为 YYYY-MM-DD。")
+        tier = e.get("tier")
+        if tier is not None and (isinstance(tier, bool)
+                                 or tier not in (1, 2, 3)):
+            raise ConfigError(f"{where} 的 tier 应该是 1（便宜/小模型）、2（标准）"
+                              f"或 3（强模型），收到 {tier!r}。")
         for field in ("api_key", "model", "unit", "base_url", "provider", "note"):
             if field in e and e[field] is not None and not isinstance(e[field], str):
                 raise ConfigError(f"{where} 的 {field} 应该是字符串。")
@@ -194,7 +252,7 @@ def load(path=CONFIG):
     return _validate_config(data, path)
 
 
-def save(data, path=CONFIG):
+def _save_unlocked(data, path=CONFIG):
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
@@ -211,6 +269,21 @@ def save(data, path=CONFIG):
             pass
         raise
     os.replace(tmp, path)
+
+
+def save(data, path=CONFIG):
+    with config_lock(path):
+        _save_unlocked(data, path)
+
+
+def update_config(path, mutator):
+    """锁内重读-修改-写回：改的是磁盘上最新配置，不覆盖别人刚写的修改。
+    mutator(data) 的返回值透传；抛异常则不写回。"""
+    with config_lock(path):
+        data = load(path)
+        result = mutator(data)
+        _save_unlocked(data, path)
+        return result
 
 
 def parse_quota(s):
@@ -281,7 +354,8 @@ def cmd_init(path=CONFIG):
         return 1
     data = {"webhook_url": "",
             "platforms": [{"name": n, "quota": None, "expires": None, "api_key": "",
-                           "model": "", "note": ""} for n in TEMPLATES]}
+                           "model": "", "tier": 2,
+                           "note": TEMPLATE_NOTES.get(n, "")} for n in TEMPLATES]}
     save(data, path)
     print(f"已生成 {path}，把各平台剩余额度和到期日填进去，然后运行: ftm list（或 python3 ftm.py list）")
     return 0
@@ -321,17 +395,18 @@ def cmd_list(path=CONFIG, today=None):
 
 
 def cmd_add(name, quota, expires, path=CONFIG):
-    data = load(path)
-    for e in data["platforms"]:
-        if e.get("name") == name:
-            print(f"「{name}」已存在，用 update 改额度。")
-            return 1
     q = parse_quota(quota)
     parse_date(expires)  # 校验格式
-    data["platforms"].append({"name": name, "quota": q,
-                              "expires": None if expires == "-" else expires,
-                              "api_key": "", "model": "", "note": ""})
-    save(data, path)
+    def mutate(data):
+        if any(e.get("name") == name for e in data["platforms"]):
+            return False
+        data["platforms"].append({"name": name, "quota": q,
+                                  "expires": None if expires == "-" else expires,
+                                  "api_key": "", "model": "", "tier": 2, "note": ""})
+        return True
+    if not update_config(path, mutate):
+        print(f"「{name}」已存在，用 update 改额度。")
+        return 1
     print(f"已添加 {name}：额度 {fmt_amount(q)}，到期 {expires}")
     return 0
 
@@ -340,28 +415,30 @@ def cmd_update(name, quota, path=CONFIG, expires=None):
     q = parse_quota(quota)
     if expires is not None:
         parse_date(expires)  # 校验格式
-    data = load(path)
-    for e in data["platforms"]:
-        if e.get("name") == name:
-            e["quota"] = q
-            if expires is not None:
-                e["expires"] = None if expires == "-" else expires
-            save(data, path)
-            print(f"已更新 {name}：剩余额度 {fmt_amount(e['quota'])}"
-                  + (f"，到期 {expires}" if expires is not None else ""))
-            return 0
-    print(f"没找到「{name}」，先用 add 添加。")
-    return 1
+    def mutate(data):
+        for e in data["platforms"]:
+            if e.get("name") == name:
+                e["quota"] = q
+                if expires is not None:
+                    e["expires"] = None if expires == "-" else expires
+                return True
+        return False
+    if not update_config(path, mutate):
+        print(f"没找到「{name}」，先用 add 添加。")
+        return 1
+    print(f"已更新 {name}：剩余额度 {fmt_amount(q)}"
+          + (f"，到期 {expires}" if expires is not None else ""))
+    return 0
 
 
 def cmd_remove(name, path=CONFIG):
-    data = load(path)
-    before = len(data["platforms"])
-    data["platforms"] = [e for e in data["platforms"] if e.get("name") != name]
-    if len(data["platforms"]) == before:
+    def mutate(data):
+        before = len(data["platforms"])
+        data["platforms"] = [e for e in data["platforms"] if e.get("name") != name]
+        return len(data["platforms"]) != before
+    if not update_config(path, mutate):
         print(f"没找到「{name}」。")
         return 1
-    save(data, path)
     print(f"已删除 {name}。")
     return 0
 
@@ -463,13 +540,17 @@ class _StripAuthRedirect(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-def fetch_json(url, api_key, payload=None, timeout=20):
-    """带 Bearer 密钥请求 JSON。payload 为 None 时 GET，否则 POST。
-    密钥只走 https（本机 localhost 调试除外），拒绝明文 http 把密钥裸发出去。"""
+def _check_key_url(url):
     parsed = urllib.parse.urlparse(url)
     local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and local):
         raise ValueError(f"接口地址必须是 https（本机调试可用 http://127.0.0.1），收到 {url!r}")
+
+
+def fetch_json(url, api_key, payload=None, timeout=20):
+    """带 Bearer 密钥请求 JSON。payload 为 None 时 GET，否则 POST。
+    密钥只走 https（本机 localhost 调试除外），拒绝明文 http 把密钥裸发出去。"""
+    _check_key_url(url)
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
     body = json.dumps(payload).encode() if payload is not None else None
@@ -480,6 +561,60 @@ def fetch_json(url, api_key, payload=None, timeout=20):
     if len(raw) > 4 * 1024 * 1024:
         raise ValueError("平台响应过大（超过 4MB），已放弃解析")
     return json.loads(raw.decode("utf-8"))
+
+
+def parse_sse_line(line):
+    """解析一行 SSE：返回 (增量文本, usage 或 None)；非数据行返回 None。
+    兼容 OpenAI 风格 choices[].delta.content 与部分平台的 message.content。"""
+    if isinstance(line, bytes):
+        line = line.decode("utf-8", "replace")
+    line = line.strip()
+    if not line.startswith("data:"):
+        return None
+    payload = line[5:].strip()
+    if payload == "[DONE]":
+        return ("", None)
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    text = ""
+    choices = data.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        if isinstance(delta, dict) and isinstance(delta.get("content"), str):
+            text = delta["content"]
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+    return (text, usage)
+
+
+def fetch_stream(url, api_key, payload=None, timeout=60):
+    """流式请求：逐段 yield (增量文本, usage 或 None)。密钥规则同 fetch_json。"""
+    _check_key_url(url)
+    body = json.dumps(dict(payload or {}, stream=True)).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream"})
+    opener = urllib.request.build_opener(_StripAuthRedirect)
+    total = 0
+    with opener.open(req, timeout=timeout) as resp:
+        for raw in resp:
+            total += len(raw)
+            if total > 16 * 1024 * 1024:
+                raise ValueError("平台流式响应过大（超过 16MB），已中断")
+            parsed = parse_sse_line(raw)
+            if parsed is not None:
+                yield parsed
+
+
+class StreamInterrupted(Exception):
+    """流式输出中途断掉且已有部分内容：不换家重答，避免重复输出。"""
+    def __init__(self, partial, cause):
+        super().__init__(f"流式输出中断：{cause}")
+        self.partial = partial
 
 
 def parse_balance(provider, data):
@@ -552,14 +687,20 @@ def cmd_sync(path=CONFIG, fetcher=fetch_json):
         ok += state == "ok"
         errors += state == "error"
     if ok:
-        save(data, path)
+        # 网络查询期间别人可能改了配置：只把查到的余额合并回最新配置
+        synced = {e["name"]: (e.get("quota"), e.get("unit"), e.get("synced_at"))
+                  for e in data["platforms"] if e.get("synced_at")}
+        def merge(fresh):
+            for e in fresh["platforms"]:
+                if e.get("name") in synced:
+                    e["quota"], e["unit"], e["synced_at"] = synced[e["name"]]
+        update_config(path, merge)
     print(f"同步完成：{ok} 个平台更新了余额"
           + (f"，{errors} 个查询失败。" if errors else "。"))
     return 1 if errors else 0  # 定时任务能靠退出码发现失败
 
 
-def ask_messages(entry, messages, fetcher=fetch_json):
-    """用一个条目的 OpenAI 兼容接口发多轮消息，返回 (回复文本, usage 或 None)。"""
+def _chat_endpoint(entry):
     provider = provider_of(entry)
     base = entry.get("base_url") or (PROVIDERS[provider]["base_url"] if provider else "")
     if not base:
@@ -568,7 +709,12 @@ def ask_messages(entry, messages, fetcher=fetch_json):
         raise ValueError(f"「{entry.get('name')}」没填 api_key")
     if not entry.get("model"):
         raise ValueError(f"「{entry.get('name')}」没填 model（模型名）")
-    data = fetcher(base.rstrip("/") + "/chat/completions", entry["api_key"],
+    return base.rstrip("/") + "/chat/completions"
+
+
+def ask_messages(entry, messages, fetcher=fetch_json):
+    """用一个条目的 OpenAI 兼容接口发多轮消息，返回 (回复文本, usage 或 None)。"""
+    data = fetcher(_chat_endpoint(entry), entry["api_key"],
                    {"model": entry["model"], "messages": list(messages)})
     try:
         content = data["choices"][0]["message"]["content"]
@@ -580,12 +726,57 @@ def ask_messages(entry, messages, fetcher=fetch_json):
     return content, usage
 
 
+def ask_messages_stream(entry, messages, streamer=fetch_stream, on_delta=None):
+    """流式版 ask_messages：增量回调 on_delta(text)，返回 (全文, usage 或 None)。
+    还没出字就失败 -> 原样抛错（上层可换家）；已出字后中断 -> StreamInterrupted。"""
+    parts, usage = [], None
+    try:
+        for text, u in streamer(_chat_endpoint(entry), entry["api_key"],
+                                {"model": entry["model"],
+                                 "messages": list(messages)}):
+            if u:
+                usage = u
+            if text:
+                parts.append(text)
+                if on_delta:
+                    on_delta(text)
+    except Exception as exc:
+        if parts:
+            raise StreamInterrupted("".join(parts), exc)
+        raise
+    content = "".join(parts)
+    if not content:
+        raise ValueError(f"「{entry.get('name')}」返回了空回复")
+    return content, usage
+
+
 def ask_entry(entry, question, fetcher=fetch_json):
     """单问一答（ask 命令用），内部走 ask_messages。"""
     return ask_messages(entry, [{"role": "user", "content": question}], fetcher)
 
 
-def ask_candidates(data, today=None):
+HARD_HINTS = ("证明", "推导", "数学", "代码", "调试", "debug", "架构", "论文",
+              "复杂", "分析", "设计", "算法", "翻译整", "写一篇", "方案",
+              "prove", "derive", "algorithm", "architecture", "essay")
+
+
+def estimate_difficulty(text):
+    """粗判难度：命中难题关键词或很长 -> hard；短问句 -> easy；其余 normal。
+    只是选平台的启发式，ask --hard/--easy 可手动覆盖。"""
+    t = (text or "").lower()
+    if len(t) > 500 or any(h in t for h in HARD_HINTS):
+        return "hard"
+    if len(t) <= 80:
+        return "easy"
+    return "normal"
+
+
+def tier_of(entry):
+    t = entry.get("tier")
+    return t if t in (1, 2, 3) else 2
+
+
+def ask_candidates(data, today=None, difficulty=None):
     """能调用的平台按先过期顺序排好：填了 api_key 和 model、未过期、额度没用完。
     额度未填（None）也算能用——很多免费平台按速率限流、没有余额数字，
     不能因为没填额度就把它们排除；同到期日时已知额度的排前面。"""
@@ -593,11 +784,17 @@ def ask_candidates(data, today=None):
              if e.get("api_key") and e.get("model")
              and e.get("quota") != 0
              and (days_left(e, today) is None or days_left(e, today) >= 0)]
-    def key(e):
+    def expiry_key(e):
         left = days_left(e, today)
         return (left is None, left if left is not None else 0,
                 e.get("quota") is None, -(e.get("quota") or 0))
-    return sorted(cands, key=key)
+    if difficulty == "easy":
+        # 简单问题：先便宜/小模型（tier 低），同 tier 先用快过期的
+        return sorted(cands, key=lambda e: (tier_of(e),) + expiry_key(e))
+    if difficulty == "hard":
+        # 难题：先强模型（tier 高），同 tier 先用快过期的
+        return sorted(cands, key=lambda e: (-tier_of(e),) + expiry_key(e))
+    return sorted(cands, key=expiry_key)
 
 
 def record_usage(data, entry, usage):
@@ -619,25 +816,48 @@ def record_usage(data, entry, usage):
     return rec
 
 
-def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json):
+def _record_usage_merged(path, entry, usage):
+    """把用量合并进磁盘最新配置（模型调用期间 web 改的额度不被覆盖）。"""
+    try:
+        update_config(path, lambda fresh: record_usage(fresh, entry, usage))
+    except ConfigError:
+        pass  # 配置被改坏时不因记账失败丢掉已拿到的回答
+
+
+def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json,
+            stream=False, streamer=fetch_stream, difficulty=None, out=None):
     data = load(path)
-    cands = ask_candidates(data, today)
+    difficulty = difficulty or estimate_difficulty(question)
+    cands = ask_candidates(data, today, difficulty)
     if not cands:
         print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
               "并确保它额度没用完、没过期。")
         return 1
+    emit = out or (lambda t: sys.stdout.write(t))
     failures = []
     for e in cands:
         try:
-            content, usage = ask_entry(e, question, fetcher)
+            if stream:
+                emit(f"用 {e['name']}（{e['model']}，{status(e, today)}）回答：\n\n")
+                content, usage = ask_messages_stream(
+                    e, [{"role": "user", "content": question}], streamer,
+                    on_delta=lambda t: (emit(t), sys.stdout.flush()
+                                        if out is None else None))
+                emit("\n")
+            else:
+                content, usage = ask_entry(e, question, fetcher)
+        except StreamInterrupted as exc:
+            _record_usage_merged(path, e, None)
+            print(f"\n✗ {e['name']} {exc}（已输出部分保留，不换家重答以免重复）")
+            return 1
         except Exception as exc:
             failures.append(f"{e['name']}：{exc}")
             print(f"✗ {e['name']} 调用失败（{exc}），换下一家…")
             continue
-        record_usage(data, e, usage)
-        save(data, path)
-        print(f"用 {e['name']}（{e['model']}，{status(e, today)}）回答：\n")
-        print(content)
+        _record_usage_merged(path, e, usage)
+        if not stream:
+            print(f"用 {e['name']}（{e['model']}，{status(e, today)}）回答：\n")
+            print(content)
         return 0
     print("全部平台都调用失败：")
     for f in failures:
@@ -645,30 +865,60 @@ def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json):
     return 1
 
 
-def chat_turn(data, messages, today=None, fetcher=fetch_json):
-    """连续对话的一轮：带全部上下文按先过期顺序逐家试，失败换家不丢上下文。
-    成功返回 (回复文本, 用的条目)，并记用量；全部失败返回 (None, 失败列表)。"""
+CHAT_MAX_MESSAGES = 20      # 上下文最多保留条数（system 不算）
+CHAT_MAX_CHARS = 20000      # 上下文总字符上限，超了从最旧的开始丢
+
+
+def trim_messages(messages, max_messages=CHAT_MAX_MESSAGES,
+                  max_chars=CHAT_MAX_CHARS):
+    """自动截断上下文：保留 system（若有）与最近对话，成对丢最旧的问答，
+    避免长聊把 token 烧光或超模型上下文。"""
+    msgs = list(messages)
+    head = msgs[:1] if msgs and msgs[0].get("role") == "system" else []
+    body = msgs[len(head):]
+    while body and (len(body) > max_messages
+                    or sum(len(m.get("content") or "") for m in body) > max_chars):
+        # 优先成对丢（user+assistant），只剩一条时也丢
+        del body[:2 if len(body) > 1 else 1]
+    return head + body
+
+
+def chat_turn(data, messages, today=None, fetcher=fetch_json,
+              stream=False, streamer=fetch_stream, on_delta=None):
+    """连续对话的一轮：按难度选平台、失败换家不丢上下文。
+    成功返回 (回复文本, 用的条目, 是否中途中断)；全部失败返回 (None, 失败列表, False)。"""
+    last_user = next((m["content"] for m in reversed(messages)
+                      if m.get("role") == "user"), "")
+    difficulty = estimate_difficulty(last_user)
     failures = []
-    for e in ask_candidates(data, today):
+    for e in ask_candidates(data, today, difficulty):
         try:
-            content, usage = ask_messages(e, messages, fetcher)
+            if stream:
+                content, usage = ask_messages_stream(e, messages, streamer,
+                                                     on_delta)
+            else:
+                content, usage = ask_messages(e, messages, fetcher)
+        except StreamInterrupted as exc:
+            record_usage(data, e, None)
+            return exc.partial, e, True
         except Exception as exc:
             failures.append(f"{e['name']}：{exc}")
             continue
         record_usage(data, e, usage)
-        return content, e
-    return None, failures
+        return content, e, False
+    return None, failures, False
 
 
 def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
-             input_fn=input, print_fn=print):
+             input_fn=input, print_fn=print,
+             stream=False, streamer=fetch_stream, out=None):
     data = load(path)
     if not ask_candidates(data, today):
         print_fn("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
                  "并确保它额度没用完、没过期。")
         return 1
-    print_fn("连续对话开始：按先过期顺序用免费额度，失败自动换家、上下文不丢。"
-             "输入 /clear 清空上下文，/exit 或 /quit 退出。")
+    print_fn("连续对话开始：按难度选平台用免费额度，失败自动换家、上下文不丢"
+             "（太长会自动截断最旧的）。输入 /clear 清空上下文，/exit 或 /quit 退出。")
     messages = []
     while True:
         try:
@@ -685,7 +935,19 @@ def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
             print_fn("上下文已清空。")
             continue
         messages.append({"role": "user", "content": line})
-        content, used = chat_turn(data, messages, today, fetcher)
+        messages = trim_messages(messages)
+        emit = out or (lambda t: sys.stdout.write(t))
+        streamed = []
+        def on_delta(t):
+            if not streamed:
+                emit("答> ")
+            streamed.append(t)
+            emit(t)
+            if out is None:
+                sys.stdout.flush()
+        content, used, interrupted = chat_turn(
+            data, messages, today, fetcher, stream=stream,
+            streamer=streamer, on_delta=on_delta if stream else None)
         if content is None:
             messages.pop()  # 这轮没答上，不污染上下文
             print_fn("全部平台都调用失败：")
@@ -693,16 +955,44 @@ def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
                 print_fn(f"  - {f}")
             continue
         messages.append({"role": "assistant", "content": content})
-        save(data, path)
-        print_fn(f"{used['name']}> {content}")
+        messages = trim_messages(messages)
+        # 只把本轮用量记录合并回最新配置，不覆盖期间 web 改的额度
+        new_rec = (data.get("usage_log") or [None])[-1]
+        if new_rec:
+            def merge(fresh, rec=new_rec):
+                log = fresh.setdefault("usage_log", [])
+                log.append(rec)
+                del log[:-1000]
+            try:
+                update_config(path, merge)
+            except ConfigError:
+                pass
+        if stream:
+            emit("\n")
+            if interrupted:
+                print_fn(f"（{used['name']} 流式中断，以上为已输出部分）")
+        else:
+            print_fn(f"{used['name']}> {content}")
     return 0
 
 
-def cmd_stats(path=CONFIG):
+def cmd_stats(path=CONFIG, week=False, today=None):
     data = load(path)
-    log = data.get("usage_log") or []
+    log = [r for r in (data.get("usage_log") or []) if isinstance(r, dict)]
+    if week:
+        today = today or date.today()
+        start = today - timedelta(days=6)
+        def in_week(r):
+            try:
+                return start <= datetime.fromisoformat(
+                    str(r.get("time"))).date() <= today
+            except ValueError:
+                return False
+        log = [r for r in log if in_week(r)]
+        print(f"最近 7 天用量小结（{start} ~ {today}）：")
     if not log:
-        print("还没有用量记录。用 ask 问过模型后这里会有统计。")
+        print("这段时间还没有用量记录。" if week else
+              "还没有用量记录。用 ask 问过模型后这里会有统计。")
         return 0
     by = {}
     for r in log:
@@ -720,7 +1010,7 @@ def cmd_stats(path=CONFIG):
     print("-" * 60)
     for name, b in sorted(by.items(), key=lambda kv: -kv[1]["calls"]):
         print(f"{name:<24}{b['calls']:<10}{b['total']:<12}{b['unknown']}")
-    last = next((r for r in reversed(log) if isinstance(r, dict)), {})
+    last = log[-1] if log else {}
     print(f"\n最近一次：{last.get('time')} {last.get('platform')} "
           f"total_tokens={last.get('total_tokens') if last.get('total_tokens') is not None else '未知'}")
     return 0
@@ -837,9 +1127,9 @@ def cmd_web(port=8765, path=CONFIG):
                 if not secrets.compare_digest(form.get("token", [""])[0], token):
                     self._send("forbidden", 403)
                     return
+                entry = update_config(
+                    path, lambda data: dict(apply_web_update(data, form)))
                 data = load(path)
-                entry = apply_web_update(data, form)
-                save(data, path)
                 self._send(render_html(data, token=token,
                                        message=f"已保存 {entry.get('name','')}"))
             except (ValueError, KeyError, ConfigError) as exc:
@@ -905,11 +1195,17 @@ def main(argv=None):
         if cmd == "sync" and not args:
             return cmd_sync()
         if cmd == "ask" and args:
-            return cmd_ask(" ".join(args))
-        if cmd == "chat" and not args:
-            return cmd_chat()
-        if cmd == "stats" and not args:
-            return cmd_stats()
+            flags = {a for a in args if a in ("--hard", "--easy", "--no-stream")}
+            words = [a for a in args if a not in flags]
+            if words:
+                return cmd_ask(" ".join(words),
+                               stream="--no-stream" not in flags,
+                               difficulty=("hard" if "--hard" in flags else
+                                           "easy" if "--easy" in flags else None))
+        if cmd == "chat" and set(args) <= {"--no-stream"}:
+            return cmd_chat(stream="--no-stream" not in args)
+        if cmd == "stats" and set(args) <= {"--week"}:
+            return cmd_stats(week="--week" in args)
         if cmd == "web" and len(args) <= 1:
             try:
                 port = int(args[0]) if args else 8765

@@ -1,5 +1,7 @@
 # free-token-manager · 免费 token 管家
 
+中文说明 · [English](README.en.md)
+
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)
 
@@ -22,9 +24,10 @@ ftm init                   # 生成配置 ~/.config/free-token-manager/config.js
 ftm sync                   # 自动查余额（有公开接口的平台）
 ftm list                   # 看板（按单位分组）
 ftm web                    # 本地网页看板 http://127.0.0.1:8765
-ftm ask "你好"              # 用先过期的平台问模型，失败自动换下一家（需填 model）
-ftm chat                   # 连续对话，失败换家不丢上下文，/exit 退出
-ftm stats                  # 用量统计
+ftm ask "你好"              # 流式回答；按难度选平台，失败自动换下一家（需填 model）
+ftm ask --hard "难题"       # 难题优先强模型（tier 3）；--easy 优先便宜/快过期；--no-stream 关流式
+ftm chat                   # 连续对话（流式），上下文自动截断，失败换家不丢，/exit 退出
+ftm stats --week           # 最近 7 天用量小结（stats 看全部）
 ftm pick                   # 下一个用哪个平台
 ftm remind                 # 3 天内过期提醒（remind 7 改成 7 天）
 ftm add 名称 额度 到期日    # 手动加平台（到期日 YYYY-MM-DD，- 表示未知）
@@ -64,10 +67,10 @@ $ ftm remind
 ## 功能
 
 - **自动查余额** `sync`：OpenRouter、DeepSeek、硅基流动、月之暗面、阶跃星辰、Novita AI 有公开查余额接口，填了 api_key 就自动同步剩余额度；没有接口的平台如实跳过，不编造数字
-- **直接调用模型** `ask "问题"`：按先过期顺序挑可用平台（填了 api_key 和 model 的），走 OpenAI 兼容接口直接回答；一家失败自动换下一家，全部失败才报错并说明每家原因
-- **连续对话** `chat`：多轮上下文聊天，按先过期顺序用额度，一家失败自动换下一家且上下文不丢，`/exit` 退出
-- **用量统计** `stats`：每次 ask/chat 记录平台、时间和 token 用量（接口没返回 usage 就记未知，不编造），汇总看额度花在哪
-- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1；额度/到期日可直接在页面上改，保存写回 config.json
+- **直接调用模型** `ask "问题"`：流式输出，走 OpenAI 兼容接口；简单问题优先便宜/小模型（tier 低）和快过期的额度，难题优先强模型（tier 高），`--hard`/`--easy` 可手动指定，`--no-stream` 关流式；没出字就失败自动换下一家，流式中途断掉保留已输出部分不重答
+- **连续对话** `chat`：流式多轮聊天，按难度选平台，失败换家上下文不丢，上下文太长自动截断最旧问答，`/clear` 清空、`/exit` 退出
+- **用量统计** `stats [--week]`：每次 ask/chat 记录平台、时间和 token 用量（接口没返回 usage 就记未知，不编造）；`--week` 只看最近 7 天小结
+- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1；额度/到期日可直接在页面上改，保存写回 config.json；文件锁保证看板与命令行同时改不互相覆盖
 - **额度看板** `list`：按单位分组（USD / CNY / 未标注），同单位才合计，不同单位不强行换算；快过期的排前面并警告
 - **先用快过期的** `pick`：自动推荐下一个该用哪个平台，不让免费额度烂在手里；已过期、没额度的自动跳过
 - **过期提醒** `remind [天数] [--quiet] [--webhook]`：输出 N 天内要过期的额度（默认 3 天）；`--quiet` 没提醒时不输出，适合定时任务；`--webhook` 把提醒发到 config.json 里自填的 `webhook_url`（默认空=不发，填了才发）
@@ -85,6 +88,7 @@ $ ftm remind
 | `expires` | 到期日 `YYYY-MM-DD`；`null` 表示未知 |
 | `api_key` | 该平台的密钥，只存本地；`sync`/`ask`/`chat` 要用 |
 | `model` | 模型名；`ask`/`chat` 要用 |
+| `tier` | 模型强弱 1（便宜/小模型）/ 2（标准）/ 3（强模型），按难度选平台靠它 |
 | `unit` | 可选，额度单位（如 USD / CNY / token），不填按已知平台推断 |
 | `base_url` | 可选，OpenAI 兼容接口地址；已知平台不用填，Cloudflare 这类带账号 ID 的要自己填 |
 | `provider` | 可选，名字认不出来时手动指定平台（如 `openrouter`） |
@@ -102,17 +106,17 @@ $ ftm remind
 
 ## 说明
 
-各平台免费额度的具体数字和规则以官网为准，本项目不编造赠送数字，模板里额度一律留空。
+各平台免费额度的具体数字和规则以官网为准，本项目不编造赠送数字，模板里额度一律留空。2026-12-26 核查：Cerebras 现为需绑支付方式的一次性试用、非长期免费层，DeepSeek 官方未公布新人赠额，模板备注里已标明。
 有查余额接口的平台用 `sync` 自动同步；没有接口的平台靠手动维护（`update` 一行命令）。
 
 ## 路线图
 
-- [ ] 按任务难度选模型：日常走免费小模型，难题才切强的
+- [x] 按任务难度选模型：tier 字段 + 简单优先便宜/快过期、难题优先强模型（--hard/--easy 可覆盖）
 - [x] 能查额度的平台自动同步（sync）
 - [x] 直接调用模型（ask，先用快过期的）
 - [x] 本地网页看板（web）
 - [x] 一键安装（install.sh）、连续对话（chat）、过期 webhook 提醒
-- [ ] 每周用量小结
+- [x] 每周用量小结（stats --week）
 
 ## 参与
 
