@@ -22,7 +22,7 @@ python3 ftm.py init        # 生成带常见平台模板的 config.json
 # 把各平台剩余额度和到期日填进 config.json
 python3 ftm.py list        # 看板
 python3 ftm.py pick        # 下一个用哪个平台
-python3 ftm.py remind      # 3 天内过期提醒
+python3 ftm.py remind      # 3 天内过期提醒（remind 7 改成 7 天）
 ```
 
 ## 长什么样
@@ -49,9 +49,9 @@ $ python3 ftm.py remind
 
 - **额度看板** `list`：每个平台剩多少、哪天过期，快过期的排最前面并警告
 - **先用快过期的** `pick`：自动推荐下一个该用哪个平台，不让免费额度烂在手里；已过期、没额度的自动跳过
-- **过期提醒** `remind`：输出 3 天内要过期的额度，放进定时任务每天跑一遍
+- **过期提醒** `remind [天数]`：输出 N 天内要过期的额度（默认 3 天），放进定时任务每天跑一遍
 - **维护条目** `add` / `update`：加平台、改剩余额度，一行命令
-- **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Mistral、GitHub Models，额度留空你自己填
+- **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Cloudflare Workers AI，额度留空你自己填
 
 ## 隐私
 

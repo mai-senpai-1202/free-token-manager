@@ -62,6 +62,25 @@ class TestCommands(unittest.TestCase):
         ftm.cmd_add("还早", "10000", "2027-06-01", self.path)
         self.assertEqual(ftm.cmd_remind(self.path, TODAY), 0)
 
+    def test_remind_same_day_tie_and_window(self):
+        # 同一天过期的两条不能让排序崩掉
+        ftm.cmd_add("甲", "10000", "2026-12-27", self.path)
+        ftm.cmd_add("乙", "20000", "2026-12-27", self.path)
+        ftm.cmd_add("丙", "30000", "2027-01-04", self.path)  # 10 天后
+        self.assertEqual(ftm.cmd_remind(self.path, TODAY), 0)
+        self.assertEqual(ftm.cmd_remind(self.path, TODAY, within=14), 0)
+        with self.assertRaises(ValueError):
+            ftm.cmd_remind(self.path, TODAY, within=-1)
+
+    def test_quota_must_be_non_negative_finite(self):
+        for bad in ("-5", "nan", "inf", "-inf"):
+            with self.assertRaises(ValueError):
+                ftm.cmd_add("坏额度", bad, "2027-01-01", self.path)
+        ftm.cmd_add("正常", "100", "2027-01-01", self.path)
+        with self.assertRaises(ValueError):
+            ftm.cmd_update("正常", "-1", self.path)
+        self.assertEqual(ftm.load(self.path)["platforms"][0]["quota"], 100)
+
     def test_status(self):
         self.assertIn("今天过期", ftm.status({"expires": "2026-12-25"}, TODAY))
         self.assertIn("已过期", ftm.status({"expires": "2026-12-20"}, TODAY))

@@ -10,10 +10,11 @@
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
   python3 ftm.py update 名称 额度      更新剩余额度
   python3 ftm.py pick                 推荐下一个用哪个平台（先用快过期的）
-  python3 ftm.py remind               输出 3 天内过期提醒（适合放进定时任务）
+  python3 ftm.py remind [天数]        输出 N 天内过期提醒，默认 3 天（适合放进定时任务）
   python3 ftm.py init                 生成带常见平台模板的 config.json
 """
 import json
+import math
 import os
 import sys
 from datetime import date, datetime
@@ -31,8 +32,7 @@ TEMPLATES = [
     "Google Gemini",
     "DeepSeek",
     "Cerebras",
-    "Mistral",
-    "GitHub Models",
+    "Cloudflare Workers AI",
 ]
 
 
@@ -50,6 +50,16 @@ def save(data, path=CONFIG):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
+
+
+def parse_quota(s):
+    """额度必须是非负有限数字；'-' 表示未填。"""
+    if s == "-":
+        return None
+    q = float(s)
+    if not math.isfinite(q) or q < 0:
+        raise ValueError(f"额度必须是非负数字，收到 {s!r}")
+    return int(q) if q == int(q) else q
 
 
 def parse_date(s):
@@ -120,9 +130,7 @@ def cmd_add(name, quota, expires, path=CONFIG):
         if e.get("name") == name:
             print(f"「{name}」已存在，用 update 改额度。")
             return 1
-    q = None if quota == "-" else float(quota)
-    if q is not None and q == int(q):
-        q = int(q)
+    q = parse_quota(quota)
     parse_date(expires)  # 校验格式
     data["platforms"].append({"name": name, "quota": q, "expires": None if expires == "-" else expires, "api_key": "", "note": ""})
     save(data, path)
@@ -134,8 +142,7 @@ def cmd_update(name, quota, path=CONFIG):
     data = load(path)
     for e in data["platforms"]:
         if e.get("name") == name:
-            q = float(quota)
-            e["quota"] = int(q) if q == int(q) else q
+            e["quota"] = parse_quota(quota)
             save(data, path)
             print(f"已更新 {name}：剩余额度 {fmt_amount(e['quota'])}")
             return 0
@@ -172,6 +179,8 @@ def cmd_pick(path=CONFIG, today=None):
 
 
 def cmd_remind(path=CONFIG, today=None, within=3):
+    if within < 0:
+        raise ValueError(f"天数不能为负，收到 {within}")
     data = load(path)
     hits = []
     for e in data["platforms"]:
@@ -181,7 +190,7 @@ def cmd_remind(path=CONFIG, today=None, within=3):
     if not hits:
         print(f"{within} 天内没有要过期的额度。")
         return 0
-    for left, e in sorted(hits):
+    for left, e in sorted(hits, key=lambda h: h[0]):
         when = "今天" if left == 0 else f"{left} 天后"
         print(f"⚠ {e['name']} 剩 {fmt_amount(e.get('quota'))}，{when}过期（{e.get('expires')}），赶紧用掉。")
     return 0
@@ -204,8 +213,8 @@ def main(argv=None):
             return cmd_update(*args)
         if cmd == "pick":
             return cmd_pick()
-        if cmd == "remind":
-            return cmd_remind()
+        if cmd == "remind" and len(args) <= 1:
+            return cmd_remind(within=int(args[0]) if args else 3)
     except ValueError as exc:
         print(f"参数不对：{exc}")
         return 2
