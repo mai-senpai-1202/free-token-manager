@@ -20,10 +20,11 @@ git clone https://github.com/mai-senpai-1202/free-token-manager.git
 cd free-token-manager
 python3 ftm.py init        # 生成带常见平台模板的 config.json
 # 把各平台的 api_key 填进 config.json（只存本地）
-python3 ftm.py sync        # 自动查余额（OpenRouter/DeepSeek/硅基流动/月之暗面）
+python3 ftm.py sync        # 自动查余额（有公开接口的平台）
 python3 ftm.py list        # 看板
 python3 ftm.py web         # 本地网页看板 http://127.0.0.1:8765
-python3 ftm.py ask "你好"   # 用先过期的平台直接问模型（需填 model）
+python3 ftm.py ask "你好"   # 用先过期的平台问模型，失败自动换下一家（需填 model）
+python3 ftm.py stats       # 用量统计
 python3 ftm.py pick        # 下一个用哪个平台
 python3 ftm.py remind      # 3 天内过期提醒（remind 7 改成 7 天）
 ```
@@ -50,14 +51,15 @@ $ python3 ftm.py remind
 
 ## 功能
 
-- **自动查余额** `sync`：OpenRouter、DeepSeek、硅基流动、月之暗面有公开查余额接口，填了 api_key 就自动同步剩余额度；没有接口的平台如实跳过，不编造数字
-- **直接调用模型** `ask "问题"`：自动挑先过期的可用平台（填了 api_key 和 model 的），走 OpenAI 兼容接口直接回答，先把快过期的免费额度用掉
-- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1，不想敲命令时打开浏览器看
+- **自动查余额** `sync`：OpenRouter、DeepSeek、硅基流动、月之暗面、阶跃星辰、Novita AI 有公开查余额接口，填了 api_key 就自动同步剩余额度；没有接口的平台如实跳过，不编造数字
+- **直接调用模型** `ask "问题"`：按先过期顺序挑可用平台（填了 api_key 和 model 的），走 OpenAI 兼容接口直接回答；一家失败自动换下一家，全部失败才报错并说明每家原因
+- **用量统计** `stats`：每次 ask 记录平台、时间和 token 用量（接口没返回 usage 就记未知，不编造），汇总看额度花在哪
+- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1；额度/到期日可直接在页面上改，保存写回 config.json
 - **额度看板** `list`：每个平台剩多少、哪天过期，快过期的排最前面并警告
 - **先用快过期的** `pick`：自动推荐下一个该用哪个平台，不让免费额度烂在手里；已过期、没额度的自动跳过
 - **过期提醒** `remind [天数]`：输出 N 天内要过期的额度（默认 3 天），放进定时任务每天跑一遍
 - **维护条目** `add` / `update`：加平台、改剩余额度，一行命令
-- **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Cloudflare Workers AI、月之暗面、智谱 GLM，额度留空，填 api_key 后可自动同步
+- **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Cloudflare Workers AI、月之暗面、智谱 GLM、阶跃星辰、Novita AI，额度留空，填 api_key 后可自动同步
 
 ## 隐私
 

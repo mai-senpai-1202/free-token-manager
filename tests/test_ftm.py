@@ -180,3 +180,79 @@ class TestWeb(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAskRetryStats(unittest.TestCase):
+    def _path(self):
+        return make_config([
+            {"name": "DeepSeek", "quota": 10, "expires": "2026-12-27",
+             "api_key": "k2", "model": "m2"},
+            {"name": "OpenRouter", "quota": 10, "expires": "2027-06-01",
+             "api_key": "k1", "model": "m1"},
+        ])
+
+    def test_ask_falls_back_to_next_and_records_usage(self):
+        path = self._path()
+        def fake(url, key, payload=None):
+            if "deepseek" in url:
+                raise OSError("down")
+            return {"choices": [{"message": {"content": "好"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2,
+                              "total_tokens": 5}}
+        try:
+            self.assertEqual(ftm.cmd_ask("hi", path, TODAY, fetcher=fake), 0)
+            log = ftm.load(path)["usage_log"]
+            self.assertEqual(len(log), 1)
+            self.assertEqual(log[0]["platform"], "OpenRouter")
+            self.assertEqual(log[0]["total_tokens"], 5)
+            self.assertEqual(ftm.cmd_stats(path), 0)
+        finally:
+            os.unlink(path)
+
+    def test_ask_all_fail_and_unknown_usage(self):
+        path = self._path()
+        def boom(url, key, payload=None):
+            raise OSError("down")
+        try:
+            self.assertEqual(ftm.cmd_ask("hi", path, TODAY, fetcher=boom), 1)
+            self.assertNotIn("usage_log", ftm.load(path))
+            # usage 缺失记未知，不编造
+            def no_usage(url, key, payload=None):
+                return {"choices": [{"message": {"content": "好"}}]}
+            self.assertEqual(ftm.cmd_ask("hi", path, TODAY, fetcher=no_usage), 0)
+            self.assertIsNone(ftm.load(path)["usage_log"][0]["total_tokens"])
+        finally:
+            os.unlink(path)
+
+
+class TestWebEdit(unittest.TestCase):
+    def test_apply_web_update_validates(self):
+        data = {"platforms": [{"name": "甲", "quota": 1, "expires": None}]}
+        ftm.apply_web_update(data, {"idx": ["0"], "quota": ["42.5"],
+                                    "expires": ["2027-01-01"]})
+        self.assertEqual(data["platforms"][0]["quota"], 42.5)
+        self.assertEqual(data["platforms"][0]["expires"], "2027-01-01")
+        ftm.apply_web_update(data, {"idx": ["0"], "quota": [""], "expires": [""]})
+        self.assertIsNone(data["platforms"][0]["quota"])
+        with self.assertRaises(ValueError):
+            ftm.apply_web_update(data, {"idx": ["9"], "quota": ["1"], "expires": [""]})
+        with self.assertRaises(ValueError):
+            ftm.apply_web_update(data, {"idx": ["0"], "quota": ["-1"], "expires": [""]})
+        with self.assertRaises(ValueError):
+            ftm.apply_web_update(data, {"idx": ["0"], "quota": ["1"],
+                                        "expires": ["2027/01/01"]})
+
+    def test_render_html_has_form_and_escapes_values(self):
+        data = {"platforms": [{"name": "甲", "quota": '"><b>', "expires": None}]}
+        page = ftm.render_html(data, TODAY)
+        self.assertIn('method="post"', page)
+        self.assertNotIn('"><b>', page)
+
+
+class TestSyncNewProviders(unittest.TestCase):
+    def test_parse_balance_stepfun_novita(self):
+        self.assertEqual(ftm.parse_balance("stepfun", {"balance": 12.3}), 12.3)
+        self.assertEqual(ftm.parse_balance(
+            "novita", {"availableBalance": "25000"}), 2.5)
+        self.assertIsNone(ftm.parse_balance("stepfun", {}))
+        self.assertIsNone(ftm.parse_balance("novita", {}))

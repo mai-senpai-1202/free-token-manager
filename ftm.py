@@ -7,9 +7,10 @@
 
 用法:
   python3 ftm.py list                 看板：额度、到期倒数、快过期警告
-  python3 ftm.py sync                 自动查余额（OpenRouter/DeepSeek/硅基流动）
-  python3 ftm.py ask "问题"           用先过期的平台直接问模型（需填 api_key 和 model）
-  python3 ftm.py web [端口]           本地网页看板（默认 8765，只绑 127.0.0.1）
+  python3 ftm.py sync                 自动查余额（有公开接口的平台）
+  python3 ftm.py ask "问题"           用先过期的平台问模型，失败自动换下一家
+  python3 ftm.py stats                用量统计（ask 记录汇总）
+  python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
   python3 ftm.py update 名称 额度      更新剩余额度
   python3 ftm.py pick                 推荐下一个用哪个平台（先用快过期的）
@@ -22,6 +23,7 @@ import math
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,6 +44,8 @@ TEMPLATES = [
     "Cloudflare Workers AI",
     "Moonshot 月之暗面",
     "智谱 GLM",
+    "StepFun 阶跃星辰",
+    "Novita AI",
 ]
 
 # 已知平台的接口信息。balance_url 为公开的查余额接口（没有的平台留空，
@@ -86,6 +90,12 @@ PROVIDERS = {
                 "unit": ""},
     "zhipu": {"keywords": ["智谱", "glm", "zhipu"], "balance_url": "",
               "base_url": "https://open.bigmodel.cn/api/paas/v4", "unit": ""},
+    "stepfun": {"keywords": ["stepfun", "阶跃"],
+                "balance_url": "https://api.stepfun.com/v1/accounts",
+                "base_url": "https://api.stepfun.com/v1", "unit": "CNY"},
+    "novita": {"keywords": ["novita"],
+               "balance_url": "https://api.novita.ai/openapi/v1/billing/balance/detail",
+               "base_url": "https://api.novita.ai/openai/v1", "unit": "USD"},
 }
 
 
@@ -292,6 +302,13 @@ def parse_balance(provider, data):
             d = data.get("data") or {}
             v = d.get("available_balance")
             return float(v) if v is not None else None
+        if provider == "stepfun":
+            v = data.get("balance")
+            return float(v) if v is not None else None
+        if provider == "novita":
+            # 官方文档：金额是字符串，单位 1/10000 USD
+            v = data.get("availableBalance")
+            return float(v) / 10000 if v is not None else None
     except (TypeError, ValueError, KeyError):
         return None
     return None
@@ -335,7 +352,7 @@ def cmd_sync(path=CONFIG, fetcher=fetch_json):
 
 
 def ask_entry(entry, question, fetcher=fetch_json):
-    """用一个条目的 OpenAI 兼容接口问模型，返回回复文本。"""
+    """用一个条目的 OpenAI 兼容接口问模型，返回 (回复文本, usage 或 None)。"""
     provider = provider_of(entry)
     base = entry.get("base_url") or (PROVIDERS[provider]["base_url"] if provider else "")
     if not base:
@@ -347,64 +364,170 @@ def ask_entry(entry, question, fetcher=fetch_json):
     data = fetcher(base.rstrip("/") + "/chat/completions", entry["api_key"],
                    {"model": entry["model"],
                     "messages": [{"role": "user", "content": question}]})
-    return data["choices"][0]["message"]["content"]
+    content = data["choices"][0]["message"]["content"]
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+    return content, usage
+
+
+def ask_candidates(data, today=None):
+    """能调用的平台按先过期顺序排好：有额度、未过期、填了 api_key 和 model。"""
+    cands = [e for e in data["platforms"]
+             if e.get("api_key") and e.get("model") and e.get("quota")
+             and (days_left(e, today) is None or days_left(e, today) >= 0)]
+    def key(e):
+        left = days_left(e, today)
+        return (left is None, left if left is not None else 0,
+                -(e.get("quota") or 0))
+    return sorted(cands, key=key)
+
+
+def record_usage(data, entry, usage):
+    """记一条 ask 用量。usage 缺失记未知（None），不编造。"""
+    rec = {"time": datetime.now().isoformat(timespec="seconds"),
+           "platform": entry.get("name", ""), "model": entry.get("model", ""),
+           "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+    if usage:
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            v = usage.get(k)
+            if isinstance(v, (int, float)) and math.isfinite(v):
+                rec[k] = int(v)
+        if rec["total_tokens"] is None and rec["prompt_tokens"] is not None \
+                and rec["completion_tokens"] is not None:
+            rec["total_tokens"] = rec["prompt_tokens"] + rec["completion_tokens"]
+    data.setdefault("usage_log", []).append(rec)
+    return rec
 
 
 def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json):
     data = load(path)
-    # 先用快过期的；但必须填了 api_key 和 model 才能调用
-    usable = {"platforms": [e for e in data["platforms"]
-                             if e.get("api_key") and e.get("model")]}
-    e = pick(usable, today)
-    if e is None:
+    cands = ask_candidates(data, today)
+    if not cands:
         print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
               "并确保它有额度、没过期。")
         return 1
-    print(f"用 {e['name']}（{e['model']}，{status(e, today)}）回答：\n")
-    try:
-        print(ask_entry(e, question, fetcher))
-    except Exception as exc:
-        print(f"调用失败：{exc}")
-        return 1
+    failures = []
+    for e in cands:
+        try:
+            content, usage = ask_entry(e, question, fetcher)
+        except Exception as exc:
+            failures.append(f"{e['name']}：{exc}")
+            print(f"✗ {e['name']} 调用失败（{exc}），换下一家…")
+            continue
+        record_usage(data, e, usage)
+        save(data, path)
+        print(f"用 {e['name']}（{e['model']}，{status(e, today)}）回答：\n")
+        print(content)
+        return 0
+    print("全部平台都调用失败：")
+    for f in failures:
+        print(f"  - {f}")
+    return 1
+
+
+def cmd_stats(path=CONFIG):
+    data = load(path)
+    log = data.get("usage_log") or []
+    if not log:
+        print("还没有用量记录。用 ask 问过模型后这里会有统计。")
+        return 0
+    by = {}
+    for r in log:
+        b = by.setdefault(r.get("platform", "?"),
+                          {"calls": 0, "total": 0, "unknown": 0})
+        b["calls"] += 1
+        if r.get("total_tokens") is None:
+            b["unknown"] += 1
+        else:
+            b["total"] += r["total_tokens"]
+    print(f"{'平台':<24}{'调用次数':<10}{'总 token':<12}未知用量次数")
+    print("-" * 60)
+    for name, b in sorted(by.items(), key=lambda kv: -kv[1]["calls"]):
+        print(f"{name:<24}{b['calls']:<10}{b['total']:<12}{b['unknown']}")
+    last = log[-1]
+    print(f"\n最近一次：{last.get('time')} {last.get('platform')} "
+          f"total_tokens={last.get('total_tokens') if last.get('total_tokens') is not None else '未知'}")
     return 0
 
 
-def render_html(data, today=None):
-    rows = sorted(data["platforms"],
-                  key=lambda e: (days_left(e, today) is None,
-                                 days_left(e, today) or 0))
+def apply_web_update(data, form):
+    """处理看板表单：按下标改额度/到期日。校验不过抛 ValueError，不写坏数据。"""
+    idx = int(form.get("idx", [""])[0])
+    rows = data["platforms"]
+    if not 0 <= idx < len(rows):
+        raise ValueError("条目不存在")
+    quota_raw = form.get("quota", [""])[0].strip()
+    expires_raw = form.get("expires", [""])[0].strip()
+    quota = None if quota_raw == "" else parse_quota(quota_raw)
+    expires = None
+    if expires_raw:
+        parse_date(expires_raw)  # 校验格式
+        expires = expires_raw
+    rows[idx]["quota"] = quota
+    rows[idx]["expires"] = expires
+    return rows[idx]
+
+
+def render_html(data, today=None, message=""):
+    order = sorted(range(len(data["platforms"])),
+                   key=lambda i: (days_left(data["platforms"][i], today) is None,
+                                  days_left(data["platforms"][i], today) or 0))
     trs = []
-    for e in rows:
+    for i in order:
+        e = data["platforms"][i]
         left = days_left(e, today)
         cls = "warn" if left is not None and 0 <= left <= 3 else (
             "dead" if left is not None and left < 0 else "")
-        quota = fmt_amount(e.get("quota"))
-        if e.get("unit"):
-            quota += f" {html.escape(str(e['unit']))}"
+        unit = f" {html.escape(str(e['unit']))}" if e.get("unit") else ""
+        quota_val = "" if e.get("quota") is None else html.escape(str(e["quota"]), quote=True)
+        expires_val = html.escape(str(e.get("expires") or ""), quote=True)
         trs.append(
             f'<tr class="{cls}"><td>{html.escape(str(e.get("name","")))}</td>'
-            f"<td>{quota}</td><td>{html.escape(str(e.get('expires') or '-'))}</td>"
+            f'<td><form method="post">'
+            f'<input type="hidden" name="idx" value="{i}">'
+            f'<input name="quota" value="{quota_val}" size="10">{unit} '
+            f'<input name="expires" value="{expires_val}" size="10" placeholder="YYYY-MM-DD"> '
+            f'<button type="submit">保存</button></form></td>'
             f"<td>{html.escape(status(e, today))}</td></tr>")
+    msg = f'<p class="msg">{html.escape(message)}</p>' if message else ""
     return ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
             "<title>免费 token 管家</title><style>"
             "body{font-family:system-ui;margin:2rem;background:#111;color:#eee}"
             "table{border-collapse:collapse;width:100%}"
             "td,th{padding:.5rem .8rem;border-bottom:1px solid #333;text-align:left}"
             ".warn td{color:#ffb020}.dead td{color:#666;text-decoration:line-through}"
-            "</style></head><body><h1>免费 token 管家</h1>"
-            "<table><tr><th>平台<th>剩余额度<th>到期<th>状态</tr>"
+            ".msg{color:#7dd87d}input{background:#222;color:#eee;border:1px solid #444;"
+            "padding:.2rem .4rem}button{background:#333;color:#eee;border:1px solid #555;"
+            "padding:.2rem .6rem;cursor:pointer}"
+            "</style></head><body><h1>免费 token 管家</h1>" + msg +
+            "<p>额度/到期日可直接改，保存后写回 config.json。额度留空=未填，到期日留空=未知。</p>"
+            "<table><tr><th>平台<th>剩余额度 / 到期日<th>状态</tr>"
             + "".join(trs) + "</table></body></html>")
 
 
 def cmd_web(port=8765, path=CONFIG):
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            body = render_html(load(path)).encode("utf-8")
-            self.send_response(200)
+        def _send(self, body_text, code=200):
+            body = body_text.encode("utf-8")
+            self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):
+            self._send(render_html(load(path)))
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                form = urllib.parse.parse_qs(
+                    self.rfile.read(length).decode("utf-8"))
+                data = load(path)
+                entry = apply_web_update(data, form)
+                save(data, path)
+                self._send(render_html(data, message=f"已保存 {entry.get('name','')}"))
+            except (ValueError, KeyError) as exc:
+                self._send(render_html(load(path), message=f"保存失败：{exc}"), 400)
 
         def log_message(self, *args):
             pass
@@ -441,6 +564,8 @@ def main(argv=None):
             return cmd_sync()
         if cmd == "ask" and args:
             return cmd_ask(" ".join(args))
+        if cmd == "stats":
+            return cmd_stats()
         if cmd == "web" and len(args) <= 1:
             return cmd_web(port=int(args[0]) if args else 8765)
     except ValueError as exc:
