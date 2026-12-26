@@ -1,5 +1,13 @@
 # 更新日志
 
+## 2026-12-26 · v0.4.0
+
+- 一键安装：`install.sh` 把 ftm 装到 ~/.local/bin，装完直接敲 `ftm`；配置默认放 ~/.config/free-token-manager/config.json（脚本旁已有 config.json 时仍用旧位置，FTM_CONFIG 可覆盖）
+- 新增 `chat` 连续对话：多轮上下文，失败自动换下一家且上下文不丢，用量照记，`/exit` 退出
+- `remind` 主动提醒：`--quiet` 没提醒时不输出（适合定时任务）；`--webhook` 把提醒发到 config.json 自填的 webhook_url（默认空=不发）
+- `list` 按单位分组展示（USD / CNY / 未标注单位），同单位才合计，不同单位不强行换算
+- 单元测试增至 25 个
+
 ## 2026-12-26 · v0.3.0
 
 - `ask` 失败自动换下一家：按先过期顺序逐家重试，全部失败才报错并列出每家原因

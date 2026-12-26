@@ -256,3 +256,104 @@ class TestSyncNewProviders(unittest.TestCase):
             "novita", {"availableBalance": "25000"}), 2.5)
         self.assertIsNone(ftm.parse_balance("stepfun", {}))
         self.assertIsNone(ftm.parse_balance("novita", {}))
+
+
+class TestRemindWebhook(unittest.TestCase):
+    def test_remind_lines_and_webhook(self):
+        path = make_config([
+            {"name": "OpenRouter", "quota": 9.5, "expires": "2026-12-27"},
+            {"name": "还早", "quota": 100, "expires": "2027-06-01"},
+        ])
+        try:
+            lines = ftm.remind_lines(ftm.load(path), TODAY, 3)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("9.5 USD", lines[0])  # 带单位
+            sent = {}
+            def poster(url, text):
+                sent["url"], sent["text"] = url, text
+                return True
+            # 没填 webhook_url：不发
+            self.assertEqual(ftm.cmd_remind(path, TODAY, 3, webhook=True,
+                                            poster=poster), 0)
+            self.assertEqual(sent, {})
+            # 填了才发
+            data = ftm.load(path)
+            data["webhook_url"] = "https://example.com/hook"
+            ftm.save(data, path)
+            self.assertEqual(ftm.cmd_remind(path, TODAY, 3, webhook=True,
+                                            poster=poster), 0)
+            self.assertEqual(sent["url"], "https://example.com/hook")
+            self.assertIn("OpenRouter", sent["text"])
+            # quiet + 无提醒：静默返回 0
+            self.assertEqual(ftm.cmd_remind(path, TODAY, 0, quiet=True), 0)
+            with self.assertRaises(ValueError):
+                ftm.post_webhook("ftp://x", "hi")
+        finally:
+            os.unlink(path)
+
+
+class TestChat(unittest.TestCase):
+    def test_chat_keeps_context_and_fails_over(self):
+        path = make_config([
+            {"name": "DeepSeek", "quota": 10, "expires": "2026-12-27",
+             "api_key": "k2", "model": "m2"},
+            {"name": "OpenRouter", "quota": 10, "expires": "2027-06-01",
+             "api_key": "k1", "model": "m1"},
+        ])
+        seen = []
+        def fake(url, key, payload=None):
+            seen.append((url, [m["content"] for m in payload["messages"]]))
+            if "deepseek" in url and len(payload["messages"]) > 2:
+                raise OSError("down")  # 第二轮第一家挂掉，换家
+            return {"choices": [{"message": {"content": "答"}}],
+                    "usage": {"total_tokens": 5}}
+        inputs = iter(["第一问", "第二问", "/exit"])
+        out = []
+        try:
+            rc = ftm.cmd_chat(path, TODAY, fetcher=fake,
+                              input_fn=lambda prompt="": next(inputs),
+                              print_fn=out.append)
+            self.assertEqual(rc, 0)
+            # 第二轮换到 OpenRouter 时带了全部上下文（问1+答+问2）
+            last_url, last_msgs = seen[-1]
+            self.assertIn("openrouter", last_url)
+            self.assertEqual(last_msgs, ["第一问", "答", "第二问"])
+            self.assertEqual(len(ftm.load(path)["usage_log"]), 2)
+        finally:
+            os.unlink(path)
+
+    def test_chat_none_usable(self):
+        path = make_config([{"name": "Groq", "quota": 10, "expires": None,
+                             "api_key": "", "model": ""}])
+        try:
+            self.assertEqual(ftm.cmd_chat(path, TODAY,
+                                          input_fn=lambda prompt="": "/exit",
+                                          print_fn=lambda *a: None), 1)
+        finally:
+            os.unlink(path)
+
+
+class TestListUnits(unittest.TestCase):
+    def test_unit_of_and_grouped_list(self):
+        self.assertEqual(ftm.unit_of({"name": "OpenRouter"}), "USD")
+        self.assertEqual(ftm.unit_of({"name": "DeepSeek"}), "CNY")
+        self.assertEqual(ftm.unit_of({"name": "甲", "unit": "token"}), "token")
+        self.assertEqual(ftm.unit_of({"name": "不知名"}), "未标注单位")
+        path = make_config([
+            {"name": "OpenRouter", "quota": 9.5, "expires": "2026-12-27"},
+            {"name": "DeepSeek", "quota": 88, "expires": "2027-01-01"},
+            {"name": "甲", "quota": 1000, "expires": None},
+        ])
+        try:
+            self.assertEqual(ftm.cmd_list(path, TODAY), 0)
+        finally:
+            os.unlink(path)
+
+
+class TestInstall(unittest.TestCase):
+    def test_install_script_exists(self):
+        root = os.path.join(os.path.dirname(__file__), "..")
+        with open(os.path.join(root, "install.sh"), encoding="utf-8") as f:
+            script = f.read()
+        self.assertIn(".local/bin", script)
+        self.assertIn("chmod +x", script)

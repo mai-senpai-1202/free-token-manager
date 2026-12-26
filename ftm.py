@@ -9,12 +9,15 @@
   python3 ftm.py list                 看板：额度、到期倒数、快过期警告
   python3 ftm.py sync                 自动查余额（有公开接口的平台）
   python3 ftm.py ask "问题"           用先过期的平台问模型，失败自动换下一家
-  python3 ftm.py stats                用量统计（ask 记录汇总）
+  python3 ftm.py chat                 连续对话（多轮上下文，失败换家不丢上下文，/exit 退出）
+  python3 ftm.py stats                用量统计（ask/chat 记录汇总）
   python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
   python3 ftm.py update 名称 额度      更新剩余额度
   python3 ftm.py pick                 推荐下一个用哪个平台（先用快过期的）
-  python3 ftm.py remind [天数]        输出 N 天内过期提醒，默认 3 天（适合放进定时任务）
+  python3 ftm.py remind [天数] [--quiet] [--webhook]
+                                      N 天内过期提醒，默认 3 天；--quiet 没提醒时不输出（适合定时任务）；
+                                      --webhook 把提醒发到 config.json 里自填的 webhook_url（默认空=不发）
   python3 ftm.py init                 生成带常见平台模板的 config.json
 """
 import html
@@ -28,7 +31,21 @@ import urllib.request
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-CONFIG = os.environ.get("FTM_CONFIG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json"))
+def default_config_path():
+    """配置文件位置：FTM_CONFIG 环境变量优先；脚本旁已有 config.json 就用它
+    （克隆仓库直接跑的老用法）；否则用 ~/.config/free-token-manager/config.json
+    （install.sh 装成 ftm 命令后，配置不跟程序文件混在一起）。"""
+    env = os.environ.get("FTM_CONFIG")
+    if env:
+        return env
+    beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    if os.path.exists(beside):
+        return beside
+    return os.path.join(os.path.expanduser("~"), ".config",
+                        "free-token-manager", "config.json")
+
+
+CONFIG = default_config_path()
 
 # 常见有免费额度的平台模板。额度与到期日留空，由用户按自己账号填写。
 # 本项目不编造各平台赠送数字，以各平台官网为准。
@@ -121,6 +138,8 @@ def load(path=CONFIG):
 
 
 def save(data, path=CONFIG):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -171,14 +190,26 @@ def status(entry, today=None):
     return f"{left} 天后过期"
 
 
+def unit_of(entry):
+    """条目的额度单位：条目自带 unit 优先，其次已知平台的单位，都没有标未标注。
+    不同单位（USD / CNY / token 数）不强行换算，避免编造汇率。"""
+    if entry.get("unit"):
+        return str(entry["unit"])
+    provider = provider_of(entry)
+    if provider and PROVIDERS[provider]["unit"]:
+        return PROVIDERS[provider]["unit"]
+    return "未标注单位"
+
+
 def cmd_init(path=CONFIG):
     if os.path.exists(path):
         print(f"{path} 已存在，不覆盖。")
         return 1
-    data = {"platforms": [{"name": n, "quota": None, "expires": None, "api_key": "",
+    data = {"webhook_url": "",
+            "platforms": [{"name": n, "quota": None, "expires": None, "api_key": "",
                            "model": "", "note": ""} for n in TEMPLATES]}
     save(data, path)
-    print(f"已生成 {path}，把各平台剩余额度和到期日填进去，然后运行: python3 ftm.py list")
+    print(f"已生成 {path}，把各平台剩余额度和到期日填进去，然后运行: ftm list（或 python3 ftm.py list）")
     return 0
 
 
@@ -193,10 +224,24 @@ def cmd_list(path=CONFIG, today=None):
         left = days_left(e, today)
         return (left is None, left if left is not None else 0)
     rows = sorted(rows, key=key)
-    print(f"{'平台':<24}{'剩余额度':<14}{'到期':<14}状态")
-    print("-" * 72)
+    # 按单位分组展示：同单位才合计，不同单位不换算、不混加
+    groups = {}
     for e in rows:
-        print(f"{e.get('name',''):<24}{fmt_amount(e.get('quota')):<14}{(e.get('expires') or '-'):<14}{status(e, today)}")
+        groups.setdefault(unit_of(e), []).append(e)
+    for unit in sorted(groups, key=lambda u: (u == "未标注单位", u)):
+        members = groups[unit]
+        total = sum(e["quota"] for e in members
+                    if isinstance(e.get("quota"), (int, float)))
+        print(f"\n【{unit}】共 {len(members)} 个平台，已填额度合计 {fmt_amount(total)} {unit}"
+              if unit != "未标注单位" else
+              f"\n【未标注单位】共 {len(members)} 个平台（额度单位不明，不合计）")
+        print(f"{'平台':<24}{'剩余额度':<18}{'到期':<14}状态")
+        print("-" * 76)
+        for e in members:
+            quota = fmt_amount(e.get("quota"))
+            if e.get("quota") is not None and unit != "未标注单位":
+                quota = f"{quota} {unit}"
+            print(f"{e.get('name',''):<24}{quota:<18}{(e.get('expires') or '-'):<14}{status(e, today)}")
     return 0
 
 
@@ -254,21 +299,60 @@ def cmd_pick(path=CONFIG, today=None):
     return 0
 
 
-def cmd_remind(path=CONFIG, today=None, within=3):
+def remind_lines(data, today=None, within=3):
+    """N 天内要过期的提醒行（简洁纯文本，适合定时任务直接转发）。"""
     if within < 0:
         raise ValueError(f"天数不能为负，收到 {within}")
-    data = load(path)
     hits = []
     for e in data["platforms"]:
         left = days_left(e, today)
         if left is not None and 0 <= left <= within and e.get("quota"):
             hits.append((left, e))
-    if not hits:
-        print(f"{within} 天内没有要过期的额度。")
-        return 0
+    lines = []
     for left, e in sorted(hits, key=lambda h: h[0]):
         when = "今天" if left == 0 else f"{left} 天后"
-        print(f"⚠ {e['name']} 剩 {fmt_amount(e.get('quota'))}，{when}过期（{e.get('expires')}），赶紧用掉。")
+        unit = unit_of(e)
+        amount = fmt_amount(e.get("quota"))
+        if unit != "未标注单位":
+            amount = f"{amount} {unit}"
+        lines.append(f"⚠ {e['name']} 剩 {amount}，{when}过期（{e.get('expires')}），赶紧用掉。")
+    return lines
+
+
+def post_webhook(url, text, timeout=15):
+    """把提醒文本 POST 到用户自填的 webhook（JSON {"text": ...}，兼容多数机器人）。"""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"webhook_url 不是合法的 http(s) 地址：{url!r}")
+    body = json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+    return True
+
+
+def cmd_remind(path=CONFIG, today=None, within=3, quiet=False,
+               webhook=False, poster=post_webhook):
+    data = load(path)
+    lines = remind_lines(data, today, within)
+    if not lines:
+        if not quiet:
+            print(f"{within} 天内没有要过期的额度。")
+        return 0
+    text = "\n".join(lines)
+    print(text)
+    if webhook:
+        url = (data.get("webhook_url") or "").strip()
+        if not url:
+            print("config.json 里 webhook_url 是空的，没发通知（填了才发，默认关）。")
+            return 0
+        try:
+            poster(url, text)
+            print("已发 webhook 通知。")
+        except Exception as exc:
+            print(f"webhook 发送失败：{exc}")
+            return 1
     return 0
 
 
@@ -351,8 +435,8 @@ def cmd_sync(path=CONFIG, fetcher=fetch_json):
     return 0
 
 
-def ask_entry(entry, question, fetcher=fetch_json):
-    """用一个条目的 OpenAI 兼容接口问模型，返回 (回复文本, usage 或 None)。"""
+def ask_messages(entry, messages, fetcher=fetch_json):
+    """用一个条目的 OpenAI 兼容接口发多轮消息，返回 (回复文本, usage 或 None)。"""
     provider = provider_of(entry)
     base = entry.get("base_url") or (PROVIDERS[provider]["base_url"] if provider else "")
     if not base:
@@ -362,11 +446,15 @@ def ask_entry(entry, question, fetcher=fetch_json):
     if not entry.get("model"):
         raise ValueError(f"「{entry.get('name')}」没填 model（模型名）")
     data = fetcher(base.rstrip("/") + "/chat/completions", entry["api_key"],
-                   {"model": entry["model"],
-                    "messages": [{"role": "user", "content": question}]})
+                   {"model": entry["model"], "messages": list(messages)})
     content = data["choices"][0]["message"]["content"]
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
     return content, usage
+
+
+def ask_entry(entry, question, fetcher=fetch_json):
+    """单问一答（ask 命令用），内部走 ask_messages。"""
+    return ask_messages(entry, [{"role": "user", "content": question}], fetcher)
 
 
 def ask_candidates(data, today=None):
@@ -422,6 +510,55 @@ def cmd_ask(question, path=CONFIG, today=None, fetcher=fetch_json):
     for f in failures:
         print(f"  - {f}")
     return 1
+
+
+def chat_turn(data, messages, today=None, fetcher=fetch_json):
+    """连续对话的一轮：带全部上下文按先过期顺序逐家试，失败换家不丢上下文。
+    成功返回 (回复文本, 用的条目)，并记用量；全部失败返回 (None, 失败列表)。"""
+    failures = []
+    for e in ask_candidates(data, today):
+        try:
+            content, usage = ask_messages(e, messages, fetcher)
+        except Exception as exc:
+            failures.append(f"{e['name']}：{exc}")
+            continue
+        record_usage(data, e, usage)
+        return content, e
+    return None, failures
+
+
+def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
+             input_fn=input, print_fn=print):
+    data = load(path)
+    if not ask_candidates(data, today):
+        print_fn("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model，"
+                 "并确保它有额度、没过期。")
+        return 1
+    print_fn("连续对话开始：按先过期顺序用免费额度，失败自动换家、上下文不丢。"
+             "输入 /exit 或 /quit 退出。")
+    messages = []
+    while True:
+        try:
+            line = input_fn("你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print_fn()
+            break
+        if not line:
+            continue
+        if line in ("/exit", "/quit", "退出"):
+            break
+        messages.append({"role": "user", "content": line})
+        content, used = chat_turn(data, messages, today, fetcher)
+        if content is None:
+            messages.pop()  # 这轮没答上，不污染上下文
+            print_fn("全部平台都调用失败：")
+            for f in used:
+                print_fn(f"  - {f}")
+            continue
+        messages.append({"role": "assistant", "content": content})
+        save(data, path)
+        print_fn(f"{used['name']}> {content}")
+    return 0
 
 
 def cmd_stats(path=CONFIG):
@@ -558,12 +695,19 @@ def main(argv=None):
             return cmd_update(*args)
         if cmd == "pick":
             return cmd_pick()
-        if cmd == "remind" and len(args) <= 1:
-            return cmd_remind(within=int(args[0]) if args else 3)
+        if cmd == "remind":
+            days = [a for a in args if not a.startswith("--")]
+            flags = {a for a in args if a.startswith("--")}
+            if len(days) <= 1 and flags <= {"--quiet", "--webhook"}:
+                return cmd_remind(within=int(days[0]) if days else 3,
+                                  quiet="--quiet" in flags,
+                                  webhook="--webhook" in flags)
         if cmd == "sync":
             return cmd_sync()
         if cmd == "ask" and args:
             return cmd_ask(" ".join(args))
+        if cmd == "chat" and not args:
+            return cmd_chat()
         if cmd == "stats":
             return cmd_stats()
         if cmd == "web" and len(args) <= 1:
