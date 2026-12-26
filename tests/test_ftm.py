@@ -102,5 +102,81 @@ class TestCommands(unittest.TestCase):
                 os.unlink(path)
 
 
+class TestSync(unittest.TestCase):
+    def test_parse_balance_each_provider(self):
+        self.assertEqual(ftm.parse_balance(
+            "openrouter", {"data": {"limit_remaining": 12.5}}), 12.5)
+        self.assertEqual(ftm.parse_balance(
+            "deepseek", {"balance_infos": [{"total_balance": "88.00"}]}), 88.0)
+        self.assertEqual(ftm.parse_balance(
+            "siliconflow", {"data": {"totalBalance": "3.2"}}), 3.2)
+        self.assertEqual(ftm.parse_balance(
+            "moonshot", {"data": {"available_balance": 7}}), 7.0)
+        self.assertIsNone(ftm.parse_balance("openrouter", {"data": {}}))
+        self.assertIsNone(ftm.parse_balance("deepseek", {}))
+
+    def test_sync_updates_quota_and_skips(self):
+        entry = {"name": "OpenRouter", "quota": None, "api_key": "k"}
+        state, _ = ftm.sync_entry(
+            entry, fetcher=lambda url, key: {"data": {"limit_remaining": 9.5}})
+        self.assertEqual(state, "ok")
+        self.assertEqual(entry["quota"], 9.5)
+        self.assertEqual(entry["unit"], "USD")
+        # 没填密钥、没接口的平台如实跳过，不编造
+        self.assertEqual(ftm.sync_entry({"name": "DeepSeek", "api_key": ""})[0], "skip")
+        self.assertEqual(ftm.sync_entry({"name": "Groq", "api_key": "k"})[0], "skip")
+        self.assertEqual(ftm.sync_entry({"name": "不知名平台", "api_key": "k"})[0], "skip")
+
+    def test_sync_error_reported_not_faked(self):
+        entry = {"name": "DeepSeek", "quota": 5, "api_key": "k"}
+        def boom(url, key):
+            raise OSError("network down")
+        state, msg = ftm.sync_entry(entry, fetcher=boom)
+        self.assertEqual(state, "error")
+        self.assertEqual(entry["quota"], 5)  # 失败不改原额度
+
+
+class TestAsk(unittest.TestCase):
+    def test_ask_uses_soonest_expiring_usable(self):
+        path = make_config([
+            {"name": "OpenRouter", "quota": 10, "expires": "2027-06-01",
+             "api_key": "k1", "model": "m1"},
+            {"name": "DeepSeek", "quota": 10, "expires": "2026-12-27",
+             "api_key": "k2", "model": "m2"},
+            {"name": "Groq", "quota": 10, "expires": "2026-12-26",
+             "api_key": "", "model": ""},  # 没密钥不能调用
+        ])
+        seen = {}
+        def fake(url, key, payload=None):
+            seen["url"], seen["model"] = url, payload["model"]
+            return {"choices": [{"message": {"content": "你好"}}]}
+        try:
+            self.assertEqual(ftm.cmd_ask("hi", path, TODAY, fetcher=fake), 0)
+            self.assertIn("deepseek", seen["url"])
+            self.assertEqual(seen["model"], "m2")
+        finally:
+            os.unlink(path)
+
+    def test_ask_none_usable(self):
+        path = make_config([{"name": "Groq", "quota": 10, "expires": None,
+                             "api_key": "", "model": ""}])
+        try:
+            self.assertEqual(ftm.cmd_ask("hi", path, TODAY), 1)
+        finally:
+            os.unlink(path)
+
+
+class TestWeb(unittest.TestCase):
+    def test_render_html_escapes_and_warns(self):
+        data = {"platforms": [
+            {"name": "<script>x</script>", "quota": 100, "expires": "2026-12-27"},
+            {"name": "乙", "quota": None, "expires": None},
+        ]}
+        page = ftm.render_html(data, TODAY)
+        self.assertNotIn("<script>x</script>", page)
+        self.assertIn("warn", page)
+        self.assertIn("未填", page)
+
+
 if __name__ == "__main__":
     unittest.main()

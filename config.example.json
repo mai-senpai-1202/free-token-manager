@@ -1,1 +1,6 @@
-{"platforms":[{"api_key":"","expires":"2026-12-28","name":"示例平台甲","note":"假数据示例","quota":2400000},{"api_key":"","expires":"2027-03-21","name":"示例平台乙","note":"","quota":1000000}]}
+{
+  "platforms": [
+    {"name": "示例平台甲", "quota": 2400000, "expires": "2026-12-28", "api_key": "", "model": "", "note": "假数据示例"},
+    {"name": "OpenRouter", "quota": null, "expires": null, "api_key": "填你的密钥，只存本地", "model": "填模型名", "note": "sync 可自动查余额，ask 可直接调用"}
+  ]
+}
