@@ -4,7 +4,7 @@
 
 - 英文 README（README.en.md），中英文顶部互链
 - `ask`/`chat` 流式输出（SSE 解析，`--no-stream` 可关）：没出字失败自动换家，已出字中途断掉保留部分不重答
-- CI：GitHub Actions 在 push/PR 时跑全部单元测试（Python 3.9/3.11/3.12）
+- CI：GitHub Actions workflow 已备好（push/PR 跑全部单元测试，Python 3.9/3.11/3.12），待仓库权限放行后启用
 - 按难度选模型：条目新增 `tier` 字段（1 便宜/小、2 标准、3 强）；简单问题优先低 tier 与快过期额度，难题优先高 tier，`ask --hard/--easy` 可覆盖
 - 每周用量小结：`stats --week` 只看最近 7 天
 - 模板核查（2026-12-26）：Cerebras 现为需绑支付方式的一次性试用、DeepSeek 官方未公布新人赠额，备注标明，不编造数字
