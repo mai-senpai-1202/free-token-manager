@@ -1,0 +1,71 @@
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import ftm
+
+TODAY = date(2026, 12, 27)
+
+
+def make_config(entries):
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    os.unlink(path)
+    ftm.save({"platforms": entries}, path)
+    return path
+
+
+class TestRadar(unittest.TestCase):
+    def test_old_entry_migrates_to_ai_token(self):
+        path = make_config([{"name": "旧平台", "quota": 100,
+                             "expires": "2026-12-20", "api_key": "k"}])
+        e = ftm.load(path)["platforms"][0]
+        self.assertEqual(e["category"], "ai_token")
+        self.assertEqual(e["quota_remaining"], 100)
+        self.assertEqual(e["api_key"], "k")
+
+    def test_non_ai_entry_strips_key(self):
+        path = make_config([{"name": "盘", "category": "storage", "quota": 10,
+                             "expires": "2027-01-01", "api_key": "secret"}])
+        e = ftm.load(path)["platforms"][0]
+        self.assertEqual(e["api_key"], "")
+
+    def test_templates_cover_categories(self):
+        cats = {t[0] for t in ftm.RADAR_TEMPLATES}
+        self.assertTrue({"ai_token", "cloud", "storage", "api_quota",
+                         "subscription"} <= cats)
+        self.assertGreaterEqual(len(ftm.RADAR_TEMPLATES), 16)
+        for cat, *_ in ftm.RADAR_TEMPLATES:
+            self.assertIn(cat, ftm.CATEGORIES)
+
+    def test_template_entry_fields(self):
+        e = ftm.radar_template_entry("OpenRouter", "2027-06-30", 9.5)
+        self.assertEqual(e["category"], "ai_token")
+        self.assertEqual(e["quota_remaining"], 9.5)
+        self.assertIsNone(e["quota_total"])
+        self.assertIn("console_url", e)
+        self.assertIn("reset_cycle", e)
+
+    def test_ics_reminders(self):
+        ics = ftm.export_ics_text(
+            [ftm.radar_template_entry("Gemini", "2027-06-30")])
+        self.assertIn("BEGIN:VCALENDAR", ics)
+        self.assertEqual(ics.count("BEGIN:VALARM"), 4)
+        for d in (30, 7, 3, 1):
+            self.assertIn(f"TRIGGER:-P{d}D", ics)
+
+    def test_grouping_and_dashboard_category(self):
+        entries = [ftm.radar_template_entry("Groq", "2027-01-01"),
+                   ftm.radar_template_entry("iCloud", "2027-02-01")]
+        self.assertEqual(set(ftm.group_by_category(entries)),
+                         {"ai_token", "storage"})
+        html = ftm.render_html({"platforms": entries}, today=TODAY)
+        self.assertIn("AI token", html)
+        self.assertIn("存储", html)
+
+
+if __name__ == "__main__":
+    unittest.main()

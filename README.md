@@ -109,6 +109,23 @@ $ ftm remind
 
 **（示例为假数据，日期与额度均为演示。）**
 
+## 全品类免费额度雷达
+
+不止 AI token：云服务器/算力、存储、域名/证书、订阅会员、API 额度的免费档和到期日一起管，七个品类一张账本。
+
+```bash
+ftm radar                          # 按紧急度排序：已过期 > 3天 > 7天 > 30天
+ftm radar --category cloud         # 只看某一品类
+ftm templates                      # 预置免费档模板（16 个）
+ftm add-template iCloud 2027-01-10 5   # 按模板一键添加，只填到期日和剩余额度
+ftm add 我的服务器 1 2027-06-21 --category cloud
+ftm export-ics                     # 导出日历，到期前 30/7/3/1 天提醒，导入手机日历
+```
+
+- 模板覆盖魔搭、百炼、OpenRouter、Groq、Gemini；AWS、Azure、Oracle Cloud、Cloudflare、GitHub Codespaces、Actions 分钟；Google Drive、iCloud；高德、和风天气；通用订阅会员。模板不预填额度数字，以各官网为准
+- 旧 config.json 自动迁移：原条目默认归 AI token 品类，数据不丢；非 AI 品类不存密钥
+- 网页看板按品类分组显示
+
 ## 功能
 
 - **AI 成本路由器** `route`：本地 OpenAI 兼容代理（127.0.0.1:8766/v1），工具改 base_url、model 写 auto 即可；快过期免费优先、同到期便宜优先、难题强模型优先（策略可在 config.json 的 `router.strategy` 配 expiry/cheap/strong），失败自动换家（同一提示词会发给下一家）、限流冷却、流式透传；每次调用记平台/模型/token/估算省钱，`stats --saved` 与网页看板看省钱统计和选家日志
@@ -120,7 +137,7 @@ $ ftm remind
 - **额度看板** `list`：按单位分组（USD / CNY / 未标注），同单位才合计，不同单位不强行换算；快过期的排前面并警告
 - **先用快过期的** `pick`：自动推荐下一个该用哪个平台，不让免费额度烂在手里；已过期、没额度的自动跳过
 - **过期提醒** `remind [天数] [--quiet] [--webhook]`：输出 N 天内要过期的额度（默认 3 天）；`--quiet` 没提醒时不输出，适合定时任务；`--webhook` 把提醒发到 config.json 里自填的 `webhook_url`（默认空=不发，填了才发）。注意：webhook 会把平台名、剩余额度、到期日发到你填的地址，只填你自己控制的私有频道，不要填公开群/公开频道
-- **维护条目** `add` / `update` / `remove`：加平台、改剩余额度（可顺带改到期日）、删条目，一行命令
+- **维护条目** `add` / `update` / `remove`：加平台、改剩余额度（可顺带改到期日）、删条目，一行命令；`add --category` 指定品类
 - **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Cloudflare Workers AI、月之暗面、智谱 GLM、阶跃星辰、Novita AI，额度留空，填 api_key 后可自动同步
 
 ## 配置文件字段

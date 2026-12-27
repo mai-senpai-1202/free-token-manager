@@ -15,7 +15,11 @@
                                       工具只对它说话，它按快过期>便宜选家、失败自动换家（--hard 强模型优先）
   python3 ftm.py stats [--week] [--saved]  用量统计（--week 最近 7 天；--saved 省钱估算与选家日志）
   python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
-  python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
+  python3 ftm.py add 名称 额度 到期日 [--category 品类]  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
+  python3 ftm.py radar [--category 品类]  全品类免费额度雷达：按紧急度排序
+  python3 ftm.py templates            预置免费档模板列表
+  python3 ftm.py add-template 模板名 到期日 [剩余额度]  按模板一键添加
+  python3 ftm.py export-ics [文件]    导出到期日历（到期前 30/7/3/1 天提醒，默认 ftm-radar.ics）
   python3 ftm.py update 名称 额度 [到期日]  更新剩余额度（可顺带改到期日，- 表示未知）
   python3 ftm.py remove 名称          删除条目
   python3 ftm.py pick                 推荐下一个用哪个平台（先用快过期的）
@@ -37,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
@@ -135,6 +139,94 @@ TEMPLATE_NOTES = {
 # 已知平台的接口信息。balance_url 为公开的查余额接口（没有的平台留空，
 # sync 会如实跳过）；base_url 为 OpenAI 兼容接口地址，供 ask 调用。
 # 按名称关键词匹配，条目里写了 provider 字段则优先用它。
+CATEGORIES = ("ai_token","cloud","storage","domain_cert","subscription","api_quota","other")
+RADAR_FIELDS = ("category","provider_name","quota_total","quota_remaining","unit","expires","reset_cycle","action_hint","console_url","note")
+
+CATEGORY_LABELS = {"ai_token":"AI token","cloud":"云服务器/算力","storage":"存储",
+                   "domain_cert":"域名/证书","subscription":"订阅会员",
+                   "api_quota":"API 额度","other":"其他"}
+# 预置免费档模板：只写品类/单位/重置/控制台，不预填额度数字（以官网为准）
+RADAR_TEMPLATES = [
+    ("ai_token","魔搭 ModelScope","token","以官网为准","https://modelscope.cn"),
+    ("ai_token","百炼","token","以官网为准","https://bailian.console.aliyun.com"),
+    ("ai_token","OpenRouter","USD","以官网为准","https://openrouter.ai"),
+    ("ai_token","Groq","token","以官网为准","https://console.groq.com"),
+    ("ai_token","Gemini","token","以官网为准","https://aistudio.google.com"),
+    ("cloud","AWS","USD","以官网为准","https://console.aws.amazon.com"),
+    ("cloud","Azure","USD","以官网为准","https://portal.azure.com"),
+    ("cloud","Oracle Cloud","USD","以官网为准","https://cloud.oracle.com"),
+    ("cloud","Cloudflare","请求数","以官网为准","https://dash.cloudflare.com"),
+    ("cloud","GitHub Codespaces","小时","每月","https://github.com/codespaces"),
+    ("cloud","GitHub Actions","分钟","每月","https://github.com/settings/billing"),
+    ("storage","Google Drive","GB","以官网为准","https://drive.google.com"),
+    ("storage","iCloud","GB","每月","https://www.icloud.com"),
+    ("api_quota","高德地图","次","以官网为准","https://console.amap.com"),
+    ("api_quota","和风天气","次","以官网为准","https://console.qweather.com"),
+    ("subscription","通用订阅会员","元","以官网为准",""),
+]
+
+def radar_template_entry(template_name, expires, quota=None):
+    for cat, name, unit, reset, console in RADAR_TEMPLATES:
+        if name == template_name:
+            return {"category": cat, "name": name, "provider_name": name,
+                    "unit": unit, "reset_cycle": reset, "console_url": console,
+                    "expires": expires, "quota": quota, "quota_total": None,
+                    "quota_remaining": quota, "action_hint": "", "note": "",
+                    "api_key": "", "model": "", "tier": 2}
+    raise KeyError(template_name)
+
+def group_by_category(entries):
+    groups = {}
+    for e in entries:
+        groups.setdefault(e.get("category", "other"), []).append(e)
+    return groups
+
+def export_ics_text(entries, remind_days=(30, 7, 3, 1)):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//free-token-manager//radar//CN"]
+    for e in entries:
+        exp = e.get("expires")
+        if not exp:
+            continue
+        d = date.fromisoformat(exp)
+        lines += ["BEGIN:VEVENT", f"UID:{e['name']}-{exp}@free-token-manager",
+                  f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"SUMMARY:{e['name']} 免费额度到期"]
+        for r in remind_days:
+            lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"TRIGGER:-P{r}D",
+                      f"DESCRIPTION:{e['name']} {r}天后到期", "END:VALARM"]
+        lines.append("END:VEVENT")
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+def cmd_templates():
+    for cat, name, unit, reset, console in RADAR_TEMPLATES:
+        print(f"{CATEGORY_LABELS[cat]} | {name} | 单位 {unit} | 重置 {reset} | {console or '-'}")
+    print("用法: ftm add-template 模板名 到期日 [剩余额度]（额度以官网为准，模板不预填）")
+    return 0
+
+def cmd_add_template(template_name, expires, quota=None, path=CONFIG):
+    parsed = parse_date(expires)
+    entry = radar_template_entry(template_name, parsed.isoformat() if parsed else None,
+                                 parse_quota(quota) if quota is not None else None)
+    def mutate(data):
+        if any(e.get("name") == entry["name"] for e in data["platforms"]):
+            return False
+        data["platforms"].append(entry)
+        return True
+    if not update_config(path, mutate):
+        print(f"「{template_name}」已在账本里，未重复添加。")
+        return 1
+    print(f"已添加 {template_name}（{CATEGORY_LABELS[entry['category']]}），到期 {entry['expires'] or '未知'}。")
+    return 0
+
+def cmd_export_ics(out="ftm-radar.ics", path=CONFIG):
+    data = load(path)
+    text = export_ics_text(data["platforms"])
+    with open(out, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    n = text.count("BEGIN:VEVENT")
+    print(f"已导出 {out}：{n} 个到期事件，到期前 30/7/3/1 天提醒，可导入手机日历。")
+    return 0
+
 PROVIDERS = {
     "openrouter": {
         "keywords": ["openrouter"],
@@ -228,6 +320,19 @@ def _validate_config(data, path):
         if not isinstance(e.get("name"), str) or not e["name"].strip():
             raise ConfigError(f"{where} 缺 name（平台名）。")
         where = f"{path} 里「{e['name']}」"
+        # 雷达迁移：旧条目默认 ai_token，补统一字段，不丢原数据
+        e.setdefault("category", "ai_token")
+        if e["category"] not in CATEGORIES:
+            raise ConfigError(f"{where} 的 category 应该是 {CATEGORIES} 之一。")
+        e.setdefault("provider_name", e.get("provider","") or "")
+        e.setdefault("quota_total", None)
+        e.setdefault("quota_remaining", e.get("quota"))
+        e.setdefault("reset_cycle", "")
+        e.setdefault("action_hint", "")
+        e.setdefault("console_url", "")
+        e.setdefault("unit", "")
+        if e["category"] != "ai_token":
+            e["api_key"] = ""  # 非AI不存密钥
         q = e.get("quota")
         if q is not None and (isinstance(q, bool)
                               or not isinstance(q, (int, float))
@@ -385,6 +490,28 @@ def cmd_init(path=CONFIG):
     return 0
 
 
+
+def cmd_radar(path=CONFIG, today=None, category=None):
+    data = load(path)
+    rows = [e for e in data["platforms"] if not category or e.get("category","ai_token")==category]
+    def urgency(e):
+        left = days_left(e, today)
+        if left is None: return (4, 9999)
+        if left < 0: return (0, left)
+        if left <= 3: return (1, left)
+        if left <= 7: return (2, left)
+        if left <= 30: return (3, left)
+        return (4, left)
+    rows.sort(key=urgency)
+    if not rows:
+        print("雷达暂无条目。")
+        return 0
+    for e in rows:
+        left = days_left(e, today)
+        tag = "已过期" if left is not None and left<0 else (f"{left}天" if left is not None else "无到期日")
+        print(f"[{tag}] {e.get('category','ai_token')} {e.get('name','')} 服务商={e.get('provider_name') or '-'} 剩余={fmt_amount(e.get('quota_remaining', e.get('quota')))} {e.get('unit') or ''} 到期={e.get('expires') or '-'} 重置={e.get('reset_cycle') or '-'} 动作={e.get('action_hint') or '-'} 控制台={e.get('console_url') or '-'}")
+    return 0
+
 def cmd_list(path=CONFIG, today=None):
     data = load(path)
     rows = data["platforms"]
@@ -400,7 +527,7 @@ def cmd_list(path=CONFIG, today=None):
     groups = {}
     for e in rows:
         groups.setdefault(unit_of(e), []).append(e)
-    for unit in sorted(groups, key=lambda u: (u == "未标注单位", u)):
+    for unit in sorted(groups, key=lambda u: ([CATEGORY_LABELS[c] for c in CATEGORIES].index(u.split(" · ")[0]) if u.split(" · ")[0] in CATEGORY_LABELS.values() else 99, u)):
         members = groups[unit]
         total = sum(e["quota"] for e in members
                     if isinstance(e.get("quota"), (int, float))
@@ -418,14 +545,19 @@ def cmd_list(path=CONFIG, today=None):
     return 0
 
 
-def cmd_add(name, quota, expires, path=CONFIG):
+def cmd_add(name, quota, expires, path=CONFIG, category="ai_token"):
     q = parse_quota(quota)
     parsed = parse_date(expires)  # 校验格式并统一成 YYYY-MM-DD
     expires_iso = parsed.isoformat() if parsed else None
     def mutate(data):
         if any(e.get("name") == name for e in data["platforms"]):
             return False
-        data["platforms"].append({"name": name, "quota": q,
+        if category not in CATEGORIES:
+            return False
+        data["platforms"].append({"name": name, "quota": q, "quota_remaining": q,
+                                  "quota_total": None, "category": category,
+                                  "provider_name": "", "reset_cycle": "",
+                                  "action_hint": "", "console_url": "",
                                   "expires": expires_iso,
                                   "api_key": "", "model": "", "tier": 2, "note": ""})
         return True
@@ -446,6 +578,7 @@ def cmd_update(name, quota, path=CONFIG, expires=None):
         for e in data["platforms"]:
             if e.get("name") == name:
                 e["quota"] = q
+                e["quota_remaining"] = q
                 if expires is not None:
                     e["expires"] = expires_iso
                 return True
@@ -1534,13 +1667,14 @@ def render_html(data, today=None, message="", token=""):
     # 各家一行：按到期排序，单位不同分组，额度条按组内最大值比例
     groups = {}
     for i, e in enumerate(data["platforms"]):
-        groups.setdefault(unit_of(e), []).append(i)
+        label = CATEGORY_LABELS.get(e.get("category", "ai_token"), "其他")
+        groups.setdefault(f"{label} · {unit_of(e)}", []).append(i)
     sections = []
     if not data["platforms"]:
         sections.append('<div class="card empty">还没有平台条目。先运行 '
                         '<code>ftm init</code> 生成模板，填上 api_key 和 model，'
                         '再回来刷新。</div>')
-    for unit in sorted(groups, key=lambda u: (u == "未标注单位", u)):
+    for unit in sorted(groups, key=lambda u: ([CATEGORY_LABELS[c] for c in CATEGORIES].index(u.split(" · ")[0]) if u.split(" · ")[0] in CATEGORY_LABELS.values() else 99, u)):
         idxs = sorted(groups[unit],
                       key=lambda i: (days_left(data["platforms"][i], today) is None,
                                      days_left(data["platforms"][i], today) or 0))
@@ -1762,8 +1896,25 @@ def main(argv=None):
             return cmd_init()
         if cmd == "list" and not args:
             return cmd_list()
-        if cmd == "add" and len(args) == 3:
-            return cmd_add(*args)
+        if cmd == "templates" and not args:
+            return cmd_templates()
+        if cmd == "add-template" and len(args) in (2, 3):
+            return cmd_add_template(*args)
+        if cmd == "export-ics" and len(args) <= 1:
+            return cmd_export_ics(*args)
+        if cmd == "radar":
+            cat = None
+            if "--category" in args:
+                i=args.index("--category"); cat=args[i+1] if i+1<len(args) else None
+            return cmd_radar(category=cat)
+        if cmd == "add":
+            cat="ai_token"; rest=[]
+            i=0
+            while i<len(args):
+                if args[i]=="--category" and i+1<len(args): cat=args[i+1]; i+=2
+                else: rest.append(args[i]); i+=1
+            if len(rest)==3:
+                return cmd_add(*rest, category=cat)
         if cmd == "update" and len(args) in (2, 3):
             return cmd_update(args[0], args[1],
                               expires=args[2] if len(args) == 3 else None)
