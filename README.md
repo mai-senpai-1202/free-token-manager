@@ -5,9 +5,9 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)
 
-**Stop letting free AI credits expire — route every request to the credit that expires first.**
-
 **别让免费额度过期。每个请求自动走快过期、最便宜的那家，失败自动换家。**
+
+Stop letting free AI credits expire — route every request to the credit that expires first.
 
 各家 AI 平台都在送免费额度，魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini……
 送的量不小，但散在十几个网站，过期时间各不一样。
