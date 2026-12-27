@@ -11,7 +11,9 @@
   python3 ftm.py ask "问题"           流式回答；按难度选平台（简单优先便宜/快过期，难题优先强模型 tier），
                                       失败自动换下一家；--hard/--easy 手动指定难度，--no-stream 关流式
   python3 ftm.py chat                 连续对话（流式、多轮上下文自动截断，失败换家不丢上下文，/exit 退出）
-  python3 ftm.py stats [--week]       用量统计（--week 只看最近 7 天）
+  python3 ftm.py route [端口] [--hard]  AI 成本路由器：本地 OpenAI 兼容代理（默认 127.0.0.1:8766/v1），
+                                      工具只对它说话，它按快过期>便宜选家、失败自动换家（--hard 强模型优先）
+  python3 ftm.py stats [--week] [--saved]  用量统计（--week 最近 7 天；--saved 省钱估算与选家日志）
   python3 ftm.py web [端口]           本地网页看板，可改额度/到期日（默认 8765，只绑 127.0.0.1）
   python3 ftm.py add 名称 额度 到期日  添加条目（到期日 YYYY-MM-DD，可写 - 表示未知）
   python3 ftm.py update 名称 额度 [到期日]  更新剩余额度（可顺带改到期日，- 表示未知）
@@ -35,7 +37,11 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.6.1"
+VERSION = "0.7.0"
+
+# 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
+# config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
+DEFAULT_REFERENCE_PRICE_PER_1K = 0.002
 
 
 try:
@@ -205,6 +211,16 @@ def _validate_config(data, path):
         raise ConfigError(f"{path} 里 webhook_url 应该是字符串。")
     if "usage_log" in data and not isinstance(data["usage_log"], list):
         raise ConfigError(f"{path} 里 usage_log 应该是 [...] 列表。")
+    router = data.get("router")
+    if router is not None:
+        if not isinstance(router, dict):
+            raise ConfigError(f"{path} 里 router 应该是 {{...}} 对象。")
+        ref = router.get("reference_price_per_1k_tokens")
+        if ref is not None and (isinstance(ref, bool)
+                                or not isinstance(ref, (int, float))
+                                or not math.isfinite(ref) or ref < 0):
+            raise ConfigError(f"{path} 里 router.reference_price_per_1k_tokens "
+                              "应该是非负数字（付费参照价，USD/千 token）。")
     for i, e in enumerate(platforms):
         where = f"{path} 第 {i + 1} 个平台"
         if not isinstance(e, dict):
@@ -233,6 +249,12 @@ def _validate_config(data, path):
                                  or tier not in (1, 2, 3)):
             raise ConfigError(f"{where} 的 tier 应该是 1（便宜/小模型）、2（标准）"
                               f"或 3（强模型），收到 {tier!r}。")
+        price = e.get("price_per_1k_tokens")
+        if price is not None and (isinstance(price, bool)
+                                  or not isinstance(price, (int, float))
+                                  or not math.isfinite(price) or price < 0):
+            raise ConfigError(f"{where} 的 price_per_1k_tokens 应该是非负数字"
+                              "（实际单价 USD/千 token，免费额度填 0 或不填）。")
         for field in ("api_key", "model", "unit", "base_url", "provider", "note"):
             if field in e and e[field] is not None and not isinstance(e[field], str):
                 raise ConfigError(f"{where} 的 {field} 应该是字符串。")
@@ -802,11 +824,51 @@ def ask_candidates(data, today=None, difficulty=None):
     return sorted(cands, key=expiry_key)
 
 
-def record_usage(data, entry, usage):
-    """记一条 ask 用量。usage 缺失记未知（None），不编造。"""
+def reference_price(data):
+    ref = (data.get("router") or {}).get("reference_price_per_1k_tokens")
+    if isinstance(ref, (int, float)) and not isinstance(ref, bool) \
+            and math.isfinite(ref) and ref >= 0:
+        return float(ref)
+    return DEFAULT_REFERENCE_PRICE_PER_1K
+
+
+def price_of(entry):
+    """条目实际单价（USD/千 token）：不填按免费额度 0 算。"""
+    p = entry.get("price_per_1k_tokens")
+    if isinstance(p, (int, float)) and not isinstance(p, bool) \
+            and math.isfinite(p) and p >= 0:
+        return float(p)
+    return 0.0
+
+
+def estimate_saving(data, entry, total_tokens):
+    """省钱估算：若走付费参照价本应花的钱 - 实际花的钱。
+    免费额度实际价 0，即全省。token 未知返回 (None, None)，不编造。"""
+    if not isinstance(total_tokens, (int, float)) \
+            or isinstance(total_tokens, bool) or total_tokens < 0:
+        return None, None
+    units = total_tokens / 1000.0
+    cost = round(units * price_of(entry), 6)
+    saved = round(units * (reference_price(data) - price_of(entry)), 6)
+    return saved, cost
+
+
+def record_usage(data, entry, usage, via=None, attempts=None, reason=None,
+                 difficulty=None):
+    """记一条用量（ask/chat/route 共用）。usage 缺失记未知（None），不编造。
+    route 额外记选家日志字段：via/attempts（试过哪几家）/reason（为什么选它）。"""
     rec = {"time": datetime.now().isoformat(timespec="seconds"),
            "platform": entry.get("name", ""), "model": entry.get("model", ""),
-           "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
+           "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+           "saved_estimate": None, "cost_estimate": None}
+    if via:
+        rec["via"] = via
+    if attempts:
+        rec["attempts"] = list(attempts)
+    if reason:
+        rec["reason"] = reason
+    if difficulty:
+        rec["difficulty"] = difficulty
     if usage:
         for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
             v = usage.get(k)
@@ -815,16 +877,18 @@ def record_usage(data, entry, usage):
         if rec["total_tokens"] is None and rec["prompt_tokens"] is not None \
                 and rec["completion_tokens"] is not None:
             rec["total_tokens"] = rec["prompt_tokens"] + rec["completion_tokens"]
+    rec["saved_estimate"], rec["cost_estimate"] = estimate_saving(
+        data, entry, rec["total_tokens"])
     log = data.setdefault("usage_log", [])
     log.append(rec)
     del log[:-1000]  # 只留最近 1000 条，别让 config.json 无限长大
     return rec
 
 
-def _record_usage_merged(path, entry, usage):
+def _record_usage_merged(path, entry, usage, **kw):
     """把用量合并进磁盘最新配置（模型调用期间 web 改的额度不被覆盖）。"""
     try:
-        update_config(path, lambda fresh: record_usage(fresh, entry, usage))
+        update_config(path, lambda fresh: record_usage(fresh, entry, usage, **kw))
     except ConfigError:
         pass  # 配置被改坏时不因记账失败丢掉已拿到的回答
 
@@ -981,8 +1045,395 @@ def cmd_chat(path=CONFIG, today=None, fetcher=fetch_json,
     return 0
 
 
-def cmd_stats(path=CONFIG, week=False, today=None):
+# ---------- AI 成本路由器（ftm route） ----------
+# 本地 OpenAI 兼容代理：工具把 base_url 改成 http://127.0.0.1:8766/v1，
+# model 写 auto，路由器按策略选家转发，失败自动换下一家。
+# 密钥只从 config.json 读、只发给所属平台（https、重定向跨域摘密钥，
+# 沿用 fetch_json/fetch_stream 的规则）；日志不打印密钥与请求正文。
+
+_ROUTE_COOLDOWN = {}  # 平台名 -> 冷却截止时间戳（限流/额度空后暂时跳过）
+
+
+def route_candidates(data, today=None, difficulty=None, now=None):
+    """路由器选家顺序。默认：快过期免费优先，同到期便宜优先，再低 tier；
+    难题（difficulty=hard 或 strategy=strong）：强模型 tier 高优先，同 tier 快过期优先；
+    strategy=cheap：便宜优先，同价快过期优先。冷却中的平台跳过；
+    全部在冷却时不跳过（宁可试一家也不直接报错）。"""
+    cands = [e for e in data["platforms"]
+             if e.get("api_key") and e.get("model")
+             and e.get("quota") != 0
+             and (days_left(e, today) is None or days_left(e, today) >= 0)]
+    now = now if now is not None else datetime.now().timestamp()
+    awake = [e for e in cands if _ROUTE_COOLDOWN.get(e.get("name"), 0) <= now]
+    if awake:
+        cands = awake
+    strategy = str((data.get("router") or {}).get("strategy") or "expiry").lower()
+    def expiry(e):
+        left = days_left(e, today)
+        return (left is None, left if left is not None else 0)
+    if difficulty == "hard" or strategy == "strong":
+        return sorted(cands, key=lambda e: (-tier_of(e),) + expiry(e)
+                      + (price_of(e),))
+    if strategy == "cheap":
+        return sorted(cands, key=lambda e: (price_of(e),) + expiry(e)
+                      + (tier_of(e),))
+    return sorted(cands, key=lambda e: expiry(e) + (price_of(e), tier_of(e)))
+
+
+def _route_reason(entry, today=None, difficulty=None):
+    left = days_left(entry, today)
+    if difficulty == "hard":
+        return f"难题强模型 tier{tier_of(entry)}"
+    if left is not None and left <= 7:
+        return f"快过期（{left} 天）先用"
+    if price_of(entry) == 0:
+        return "免费额度优先"
+    return "便宜优先"
+
+
+def _cooldown_seconds(data):
+    v = (data.get("router") or {}).get("cooldown_seconds")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) \
+            and math.isfinite(v) and v >= 0:
+        return float(v)
+    return 60.0
+
+
+def _maybe_cooldown(data, entry, status, message):
+    """限流（429）或额度用完类错误：冷却一段时间，期间选家跳过它。"""
+    text = str(message or "").lower()
+    if status == 429 or any(k in text for k in
+                            ("rate limit", "quota", "insufficient", "额度", "限流")):
+        _ROUTE_COOLDOWN[entry.get("name")] = \
+            datetime.now().timestamp() + _cooldown_seconds(data)
+
+
+def upstream_post(entry, payload, timeout=120):
+    """转发到一家平台，返回 (HTTP 状态, 响应 dict)。错误响应也解析成 dict
+    交给上层决定换家；网络错误抛异常。密钥规则同 fetch_json。"""
+    url = _chat_endpoint(entry)
+    _check_key_url(url)
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={
+        "Authorization": f"Bearer {entry['api_key']}",
+        "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(_StripAuthRedirect)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(4 * 1024 * 1024 + 1)
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(65536)
+        status = exc.code
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("平台响应过大（超过 4MB），已放弃解析")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        body = {"error": {"message": raw.decode("utf-8", "replace")[:500]}}
+    return status, body if isinstance(body, dict) else {"data": body}
+
+
+def _error_message(body, status):
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])[:300]
+    return f"HTTP {status}"
+
+
+def route_chat(data, payload, today=None, fetcher=upstream_post, hard=False):
+    """非流式路由一轮：按策略逐家转发，失败换下一家。
+    返回 (HTTP 状态, 响应 dict, 用的条目或 None, 试过的平台名列表)。
+    成功时把用量+省钱估算+选家日志记进 data（调用方负责落盘合并）。"""
+    messages = payload.get("messages")
+    last_user = ""
+    if isinstance(messages, list):
+        last_user = next((str(m.get("content") or "") for m in reversed(messages)
+                          if isinstance(m, dict) and m.get("role") == "user"), "")
+    difficulty = "hard" if hard else estimate_difficulty(last_user)
+    cands = route_candidates(data, today, difficulty)
+    # 客户端点名了某家的模型：那家排第一，失败仍自动换家
+    wanted = str(payload.get("model") or "auto")
+    if wanted not in ("", "auto"):
+        cands.sort(key=lambda e: 0 if e.get("model") == wanted else 1)
+    if not cands:
+        return 503, {"error": {"message": "没有能调用的平台：请在 config.json "
+                                "里给至少一个平台填 api_key 和 model，"
+                                "并确保额度没用完、没过期。",
+                                "type": "no_provider", "code": "no_provider"}}, None, []
+    attempts, failures = [], []
+    for e in cands:
+        attempts.append(e.get("name", ""))
+        fwd = dict(payload, model=e["model"])
+        fwd.pop("stream", None)
+        try:
+            status, body = fetcher(e, fwd)
+        except Exception as exc:
+            failures.append(f"{e.get('name')}：{exc}")
+            _maybe_cooldown(data, e, None, exc)
+            continue
+        if 200 <= status < 300 and body.get("choices"):
+            usage = body.get("usage") if isinstance(body.get("usage"), dict) else None
+            record_usage(data, e, usage, via="route", attempts=attempts,
+                         reason=_route_reason(e, today, difficulty),
+                         difficulty=difficulty)
+            body.setdefault("model", e["model"])
+            return 200, body, e, attempts
+        msg = _error_message(body, status)
+        failures.append(f"{e.get('name')}：{msg}")
+        _maybe_cooldown(data, e, status, msg)
+    return 502, {"error": {"message": "全部平台都调用失败：" + "；".join(failures),
+                            "type": "all_providers_failed",
+                            "code": "all_providers_failed"}}, None, attempts
+
+
+def make_route_server(port=8766, path=CONFIG, fetcher=upstream_post,
+                      streamer=fetch_stream, hard=False):
+    """建路由器 HTTP 服务（只绑 127.0.0.1）。fetcher/streamer 可注入便于测试。"""
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, obj, code=200):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _host_ok(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            return host in ("127.0.0.1", "localhost", "[::1]")
+
+        def _token_ok(self, data):
+            token = str((data.get("router") or {}).get("token") or "")
+            if not token:
+                return True  # 本地令牌可选：没配就不验（只绑本机）
+            auth = self.headers.get("Authorization") or ""
+            return secrets.compare_digest(auth, f"Bearer {token}")
+
+        def do_GET(self):
+            if not self._host_ok():
+                self._send_json({"error": {"message": "forbidden"}}, 403)
+                return
+            route = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+            try:
+                data = load(path)
+            except ConfigError as exc:
+                self._send_json({"error": {"message": str(exc)}}, 500)
+                return
+            if not self._token_ok(data):
+                self._send_json({"error": {"message": "unauthorized"}}, 401)
+                return
+            if route in ("/v1/models", "/models"):
+                models = [{"id": "auto", "object": "model",
+                           "owned_by": "free-token-manager"}]
+                seen = {"auto"}
+                for e in route_candidates(data):
+                    if e["model"] not in seen:
+                        seen.add(e["model"])
+                        models.append({"id": e["model"], "object": "model",
+                                       "owned_by": e.get("name", "")})
+                self._send_json({"object": "list", "data": models})
+            elif route in ("/", "/health", "/v1"):
+                self._send_json({"ok": True, "service": "ftm route",
+                                 "version": VERSION})
+            else:
+                self._send_json({"error": {"message": "not found"}}, 404)
+
+        def do_POST(self):
+            if not self._host_ok():
+                self._send_json({"error": {"message": "forbidden"}}, 403)
+                return
+            route = urllib.parse.urlparse(self.path).path.rstrip("/")
+            if route not in ("/v1/chat/completions", "/chat/completions"):
+                self._send_json({"error": {"message": "not found"}}, 404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= 1024 * 1024:
+                self._send_json({"error": {"message": "request too large"}}, 413)
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except ValueError:
+                self._send_json({"error": {"message": "请求不是合法 JSON"}}, 400)
+                return
+            if not isinstance(payload, dict) \
+                    or not isinstance(payload.get("messages"), list) \
+                    or not payload["messages"]:
+                self._send_json({"error": {"message": "messages 不能为空"}}, 400)
+                return
+            try:
+                data = load(path)
+            except ConfigError as exc:
+                self._send_json({"error": {"message": str(exc)}}, 500)
+                return
+            if not self._token_ok(data):
+                self._send_json({"error": {"message": "unauthorized"}}, 401)
+                return
+            if payload.get("stream"):
+                self._stream(data, payload)
+                return
+            status, body, used, attempts = route_chat(
+                data, payload, fetcher=fetcher, hard=hard)
+            if used is not None:
+                rec = (data.get("usage_log") or [None])[-1]
+                if rec:
+                    def merge(fresh, rec=rec):
+                        log = fresh.setdefault("usage_log", [])
+                        log.append(rec)
+                        del log[:-1000]
+                    try:
+                        update_config(path, merge)
+                    except ConfigError:
+                        pass
+            self._send_json(body, status)
+
+        def _stream(self, data, payload):
+            """流式透传：没出字失败自动换家；已出字中途断保留已输出、不重答。"""
+            last_user = next((str(m.get("content") or "")
+                              for m in reversed(payload["messages"])
+                              if isinstance(m, dict) and m.get("role") == "user"), "")
+            difficulty = "hard" if hard else estimate_difficulty(last_user)
+            cands = route_candidates(data, difficulty=difficulty)
+            wanted = str(payload.get("model") or "auto")
+            if wanted not in ("", "auto"):
+                cands.sort(key=lambda e: 0 if e.get("model") == wanted else 1)
+            attempts, failures = [], []
+            for e in cands:
+                attempts.append(e.get("name", ""))
+                fwd = dict(payload, model=e["model"])
+                sent, usage = False, None
+                try:
+                    for text, u in streamer(_chat_endpoint(e), e["api_key"], fwd):
+                        if u:
+                            usage = u
+                        if not sent:
+                            self.send_response(200)
+                            self.send_header("Content-Type",
+                                             "text/event-stream; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            sent = True
+                        chunk = {"id": "chatcmpl-ftm", "object": "chat.completion.chunk",
+                                 "model": e["model"],
+                                 "choices": [{"index": 0,
+                                              "delta": {"content": text},
+                                              "finish_reason": None}]}
+                        self.wfile.write(
+                            f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                            .encode("utf-8"))
+                        self.wfile.flush()
+                except Exception as exc:
+                    if sent:
+                        # 已输出部分保留：补 [DONE] 收尾并记账，不换家重答
+                        try:
+                            self.wfile.write(b"data: [DONE]\n\n")
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        _record_usage_merged(
+                            path, e, usage, via="route", attempts=attempts,
+                            reason=_route_reason(e, difficulty=difficulty),
+                            difficulty=difficulty)
+                        return
+                    failures.append(f"{e.get('name')}：{exc}")
+                    _maybe_cooldown(data, e, None, exc)
+                    continue
+                if sent:
+                    try:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    _record_usage_merged(
+                        path, e, usage, via="route", attempts=attempts,
+                        reason=_route_reason(e, difficulty=difficulty),
+                        difficulty=difficulty)
+                    return
+                failures.append(f"{e.get('name')}：空回复")
+            self._send_json({"error": {"message": "全部平台都调用失败："
+                                        + "；".join(failures),
+                                        "type": "all_providers_failed"}}, 502)
+
+        def log_message(self, *args):
+            pass  # 日志不打印请求内容与密钥
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    return server
+
+
+def cmd_route(port=8766, path=CONFIG, hard=False):
+    if not 1 <= port <= 65535:
+        print(f"端口不对：{port}，应在 1-65535 之间。")
+        return 2
     data = load(path)
+    if not route_candidates(data):
+        print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model。")
+        return 1
+    try:
+        server = make_route_server(port, path, hard=hard)
+    except OSError as exc:
+        print(f"路由器启动失败（端口 {port} 可能被占用）：{exc}")
+        return 1
+    print(f"AI 成本路由器在 http://127.0.0.1:{port}/v1 （只绑本机，Ctrl+C 退出）")
+    print("工具里把 base_url 改成上面地址、model 写 auto 即可；"
+          "按快过期>便宜选家，失败自动换家。")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def saved_summary(data):
+    """省钱汇总：只统计有 token 记录的调用，未知用量不编造金额。"""
+    log = [r for r in (data.get("usage_log") or []) if isinstance(r, dict)]
+    known = [r for r in log if isinstance(r.get("saved_estimate"), (int, float))]
+    free_calls = sum(1 for r in known if not r.get("cost_estimate"))
+    return {
+        "calls": len(log),
+        "known_calls": len(known),
+        "total_tokens": sum(int(r["total_tokens"]) for r in log
+                            if isinstance(r.get("total_tokens"), (int, float))),
+        "saved": round(sum(r["saved_estimate"] for r in known), 6),
+        "cost": round(sum(r.get("cost_estimate") or 0 for r in known), 6),
+        "free_ratio": (free_calls / len(known)) if known else None,
+        "route_log": [r for r in log if r.get("via") == "route"][-20:],
+    }
+
+
+def cmd_stats(path=CONFIG, week=False, today=None, saved=False):
+    data = load(path)
+    if saved:
+        s = saved_summary(data)
+        if not s["known_calls"]:
+            print("暂无省钱数据：先用 ftm route 或 ftm ask 调用几次，"
+                  "有 token 记录后这里会算估算省了多少。")
+            return 0
+        print(f"估算已省 ${s['saved']:.4f}（实际花费 ${s['cost']:.4f}，"
+              f"共 {s['calls']} 次调用、{s['total_tokens']} token）")
+        print(f"口径：省钱 = 若走付费参照价 ${reference_price(data)}/千 token "
+              "本应花的钱 - 实际花的钱；免费额度记为全省。只是估算，"
+              "参照价可在 config.json 的 router.reference_price_per_1k_tokens 改，"
+              "各家实际单价填 price_per_1k_tokens（不填按免费 0）。")
+        if s["route_log"]:
+            print("\n选家日志（最近 20 条）：")
+            for r in s["route_log"]:
+                attempts = r.get("attempts") or [r.get("platform", "")]
+                chain = " → ".join(attempts)
+                tokens = r.get("total_tokens")
+                print(f"{r.get('time')} [{r.get('difficulty') or 'normal'}] "
+                      f"{chain}（{r.get('reason') or ''}）"
+                      f"token={tokens if tokens is not None else '未知'} "
+                      f"估算省 ${r['saved_estimate']:.4f}"
+                      if isinstance(r.get("saved_estimate"), (int, float)) else
+                      f"{r.get('time')} {chain} token=未知")
+        return 0
     log = [r for r in (data.get("usage_log") or []) if isinstance(r, dict)]
     if week:
         today = today or date.today()
@@ -1038,41 +1489,151 @@ def apply_web_update(data, form):
 
 
 def render_html(data, today=None, message="", token=""):
-    order = sorted(range(len(data["platforms"])),
-                   key=lambda i: (days_left(data["platforms"][i], today) is None,
-                                  days_left(data["platforms"][i], today) or 0))
-    trs = []
-    for i in order:
-        e = data["platforms"][i]
+    today = today or date.today()
+    esc = lambda v: html.escape(str(v))
+    # 顶部省钱卡：本月已省（估算），没数据显「暂无」不显 0
+    log = [r for r in (data.get("usage_log") or []) if isinstance(r, dict)]
+    month = today.strftime("%Y-%m")
+    month_saved = [r["saved_estimate"] for r in log
+                   if str(r.get("time", "")).startswith(month)
+                   and isinstance(r.get("saved_estimate"), (int, float))]
+    s = saved_summary(data)
+    saved_big = f"${sum(month_saved):.2f}" if month_saved else "暂无"
+    calls = str(s["calls"]) if s["calls"] else "暂无"
+    free_ratio = (f"{s['free_ratio'] * 100:.0f}%"
+                  if s["free_ratio"] is not None else "暂无")
+    # 快过期额度：7 天内到期且有额度的，按单位分组不合计
+    expiring = {}
+    for e in data["platforms"]:
         left = days_left(e, today)
-        cls = "warn" if left is not None and 0 <= left <= 3 else (
-            "dead" if left is not None and left < 0 else "")
-        unit = f" {html.escape(str(e['unit']))}" if e.get("unit") else ""
-        quota_val = "" if e.get("quota") is None else html.escape(str(e["quota"]), quote=True)
-        expires_val = html.escape(str(e.get("expires") or ""), quote=True)
-        trs.append(
-            f'<tr class="{cls}"><td>{html.escape(str(e.get("name","")))}</td>'
-            f'<td><form method="post">'
-            f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
-            f'<input type="hidden" name="idx" value="{i}">'
-            f'<input name="quota" value="{quota_val}" size="10">{unit} '
-            f'<input name="expires" value="{expires_val}" size="10" placeholder="YYYY-MM-DD"> '
-            f'<button type="submit">保存</button></form></td>'
-            f"<td>{html.escape(status(e, today))}</td></tr>")
-    msg = f'<p class="msg">{html.escape(message)}</p>' if message else ""
+        if left is not None and 0 <= left <= 7 and isinstance(e.get("quota"), (int, float)):
+            expiring[unit_of(e)] = expiring.get(unit_of(e), 0) + e["quota"]
+    expiring_text = " · ".join(
+        f"{fmt_amount(v)} {u}" if u != "未标注单位" else fmt_amount(v)
+        for u, v in sorted(expiring.items())) or "暂无"
+    # 各家一行：按到期排序，单位不同分组，额度条按组内最大值比例
+    groups = {}
+    for i, e in enumerate(data["platforms"]):
+        groups.setdefault(unit_of(e), []).append(i)
+    sections = []
+    if not data["platforms"]:
+        sections.append('<div class="card empty">还没有平台条目。先运行 '
+                        '<code>ftm init</code> 生成模板，填上 api_key 和 model，'
+                        '再回来刷新。</div>')
+    for unit in sorted(groups, key=lambda u: (u == "未标注单位", u)):
+        idxs = sorted(groups[unit],
+                      key=lambda i: (days_left(data["platforms"][i], today) is None,
+                                     days_left(data["platforms"][i], today) or 0))
+        max_q = max([data["platforms"][i].get("quota") if isinstance(data["platforms"][i].get("quota"), (int, float)) else 0 for i in idxs] + [0])
+        rows = []
+        for i in idxs:
+            e = data["platforms"][i]
+            left = days_left(e, today)
+            if left is None:
+                dot = "gray"
+            elif left < 0:
+                dot = "red"
+            elif left <= 3:
+                dot = "orange"
+            else:
+                dot = "green"
+            q = e.get("quota")
+            q_num = q if isinstance(q, (int, float)) and not isinstance(q, bool) else None
+            pct = int(100 * q_num / max_q) if q_num and max_q else 0
+            quota_val = "" if q is None else html.escape(str(q), quote=True)
+            quota_text = fmt_amount(q_num) if q_num is not None else "未填"
+            expires_val = html.escape(str(e.get("expires") or ""), quote=True)
+            rows.append(
+                f'<div class="row{" warn" if dot == "orange" else ""}">'
+                f'<span class="dot {dot}"></span>'
+                f'<div class="grow"><div class="name">{esc(e.get("name", ""))}'
+                f'<span class="status">{quota_text} · {esc(status(e, today))}</span></div>'
+                f'<div class="bar"><i style="width:{pct}%"></i></div></div>'
+                f'<form method="post">'
+                f'<input type="hidden" name="token" value="{html.escape(token, quote=True)}">'
+                f'<input type="hidden" name="idx" value="{i}">'
+                f'<input name="quota" value="{quota_val}" size="9" placeholder="额度"> '
+                f'<input name="expires" value="{expires_val}" size="10" placeholder="YYYY-MM-DD"> '
+                f'<button type="submit">保存</button></form></div>')
+        sections.append(f'<div class="card"><h2>{esc(unit)}</h2>'
+                        + "".join(rows) + "</div>")
+    # 选家日志：最近 20 条，失败换家标橙
+    log_rows = []
+    for r in reversed(s["route_log"]):
+        attempts = r.get("attempts") or [r.get("platform", "")]
+        failed = len(attempts) > 1
+        chain = " → ".join(esc(a) for a in attempts)
+        tokens = r.get("total_tokens")
+        usage = f"{tokens} token" if tokens is not None else "用量未知"
+        saved = (f"估算省 ${r['saved_estimate']:.4f}"
+                 if isinstance(r.get("saved_estimate"), (int, float)) else "")
+        log_rows.append(
+            f'<div class="log{" failover" if failed else ""}">'
+            f'<span class="time">{esc(str(r.get("time", ""))[5:16])}</span>'
+            f'<span class="capsule">{esc(r.get("difficulty") or "normal")}</span>'
+            f'<span class="grow">{chain}'
+            f'<span class="reason">{esc(r.get("reason") or "")}</span></span>'
+            f'<span class="usage">{usage} {saved}</span></div>')
+    log_card = ('<div class="card"><h2>选家日志</h2>' + "".join(log_rows) + "</div>"
+                if log_rows else
+                '<div class="card"><h2>选家日志</h2><p class="empty">暂无路由记录。'
+                '运行 <code>ftm route</code> 后，工具的请求会记在这里。</p></div>')
+    msg = f'<p class="msg">{esc(message)}</p>' if message else ""
     return ("<!DOCTYPE html><html lang=zh><head><meta charset=utf-8>"
-            "<title>免费 token 管家</title><style>"
-            "body{font-family:system-ui;margin:2rem;background:#111;color:#eee}"
-            "table{border-collapse:collapse;width:100%}"
-            "td,th{padding:.5rem .8rem;border-bottom:1px solid #333;text-align:left}"
-            ".warn td{color:#ffb020}.dead td{color:#666;text-decoration:line-through}"
-            ".msg{color:#7dd87d}input{background:#222;color:#eee;border:1px solid #444;"
-            "padding:.2rem .4rem}button{background:#333;color:#eee;border:1px solid #555;"
-            "padding:.2rem .6rem;cursor:pointer}"
-            "</style></head><body><h1>免费 token 管家</h1>" + msg +
-            "<p>额度/到期日可直接改，保存后写回 config.json。额度留空=未填，到期日留空=未知。</p>"
-            "<table><tr><th>平台<th>剩余额度 / 到期日<th>状态</tr>"
-            + "".join(trs) + "</table></body></html>")
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>免费 token 管家 · 成本路由器</title><style>"
+            ":root{--bg:#F6F8FA;--card:#fff;--text:#14232E;--sub:#7A8A96;--line:#E6EDF2}"
+            "@media(prefers-color-scheme:dark){:root{--bg:#101820;--card:#182430;"
+            "--text:#EDF3F8;--sub:#93A5B4;--line:#263646}}"
+            "*{box-sizing:border-box}body{font-family:system-ui;margin:0;padding:20px;"
+            "background:var(--bg);color:var(--text)}"
+            ".wrap{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:14px}"
+            ".card{background:var(--card);border-radius:16px;padding:16px 20px;"
+            "box-shadow:0 1px 4px rgba(20,35,46,.06)}"
+            "h1{font-size:20px;margin:0}h2{font-size:15px;margin:0 0 10px}"
+            ".saved{font-size:40px;font-weight:600;color:#1A9E6B;line-height:1.1}"
+            ".note{color:var(--sub);font-size:12px;margin-top:4px}"
+            ".cells{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}"
+            ".cell .v{font-size:20px;font-weight:600}.cell .k{color:var(--sub);font-size:12px}"
+            ".row{display:flex;align-items:center;gap:12px;padding:10px 0;"
+            "border-top:1px solid var(--line)}.row:first-of-type{border-top:0}"
+            ".grow{flex:1;min-width:0}.name{font-weight:600}"
+            ".status{color:var(--sub);font-weight:400;font-size:12px;margin-left:8px}"
+            ".dot{width:10px;height:10px;border-radius:50%;flex:none}"
+            ".dot.green{background:#1A9E6B}.dot.orange{background:#F08C1E}"
+            ".dot.red{background:#D64545}.dot.gray{background:#9AA7B1}"
+            ".bar{height:6px;background:var(--line);border-radius:3px;margin-top:6px}"
+            ".bar i{display:block;height:6px;border-radius:3px;background:#2F7FD0}"
+            ".log{display:flex;align-items:center;gap:10px;padding:8px 0;"
+            "border-top:1px solid var(--line);font-size:14px}"
+            ".log:first-of-type{border-top:0}.log.failover{color:#C46A0A}"
+            ".time{color:var(--sub);font-size:12px;flex:none}"
+            ".capsule{border:1px solid var(--line);border-radius:999px;"
+            "padding:1px 8px;font-size:12px;flex:none}"
+            ".reason{color:var(--sub);font-size:12px;margin-left:8px}"
+            ".usage{color:var(--sub);font-size:12px;flex:none}"
+            ".empty{color:var(--sub)}.msg{color:#1A9E6B;margin:0}"
+            "input{background:var(--bg);color:var(--text);border:1px solid var(--line);"
+            "border-radius:8px;padding:4px 6px}"
+            "button{background:var(--bg);color:var(--text);border:1px solid var(--line);"
+            "border-radius:8px;padding:4px 10px;cursor:pointer}"
+            "</style></head><body><div class=wrap>"
+            "<h1>免费 token 管家 · AI 成本路由器</h1>" + msg +
+            '<div class="card"><div class="note">本月已省（估算）</div>'
+            f'<div class="saved">{saved_big}</div>'
+            '<div class="note">估算口径：若走付费参照价本应花的钱 − 实际花的钱，'
+            '免费额度记为全省；参照价可在 config.json 里改。</div></div>'
+            '<div class="cells">'
+            f'<div class="card cell"><div class="v">{calls}</div>'
+            '<div class="k">调用次数</div></div>'
+            f'<div class="card cell"><div class="v">{free_ratio}</div>'
+            '<div class="k">免费占比</div></div>'
+            f'<div class="card cell"><div class="v">{esc(expiring_text)}</div>'
+            '<div class="k">快过期额度（7 天内）</div></div></div>'
+            + "".join(sections) + log_card +
+            '<p class="note">额度/到期日可直接改，保存写回 config.json；'
+            '留空=未填/未知。看板只绑 127.0.0.1，用完关掉。</p>'
+            "</div></body></html>")
 
 
 def cmd_web(port=8765, path=CONFIG):
@@ -1207,8 +1768,20 @@ def main(argv=None):
                                            "easy" if "--easy" in flags else None))
         if cmd == "chat" and set(args) <= {"--no-stream"}:
             return cmd_chat(stream="--no-stream" not in args)
-        if cmd == "stats" and set(args) <= {"--week"}:
-            return cmd_stats(week="--week" in args)
+        if cmd == "stats" and set(args) <= {"--week", "--saved"}:
+            return cmd_stats(week="--week" in args, saved="--saved" in args)
+        if cmd == "route":
+            if args and args[0] in ("-h", "--help"):
+                print(__doc__)
+                return 0
+            ports = [a for a in args if not a.startswith("--")]
+            if len(ports) <= 1 and set(args) - set(ports) <= {"--hard"}:
+                try:
+                    port = int(ports[0]) if ports else 8766
+                except ValueError:
+                    print(f"参数不对：端口应该是整数，收到 {ports[0]!r}")
+                    return 2
+                return cmd_route(port=port, hard="--hard" in args)
         if cmd == "web" and len(args) <= 1:
             try:
                 port = int(args[0]) if args else 8765

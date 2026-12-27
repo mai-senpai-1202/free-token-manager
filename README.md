@@ -1,11 +1,13 @@
-# free-token-manager · 免费 token 管家
+# free-token-manager · 免费 token 管家 + AI 成本路由器
 
 中文说明 · [English](README.en.md)
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)
 
-**Stop letting free AI credits expire. Use the expiring ones first.**
+**Stop letting free AI credits expire — route every request to the credit that expires first.**
+
+**别让免费额度过期。每个请求自动走快过期、最便宜的那家，失败自动换家。**
 
 各家 AI 平台都在送免费额度，魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini……
 送的量不小，但散在十几个网站，过期时间各不一样。
@@ -13,9 +15,33 @@
 
 别人省 token 靠少说话。**这个工具直接让你不花钱：先把免费的用完。**
 
+## 成本路由器：三行命令
+
+```bash
+ftm route        # 启动本地代理 http://127.0.0.1:8766/v1（只绑本机）
+curl http://127.0.0.1:8766/v1/chat/completions -d '{"model":"auto","messages":[{"role":"user","content":"你好"}]}'
+ftm stats --saved   # 看估算省了多少钱、每次选了哪家
+```
+
+任何支持 OpenAI 接口的工具，把 `base_url` 改成 `http://127.0.0.1:8766/v1`、`model` 写 `auto` 就行。
+路由器自己挑：**快过期的免费额度先用，同到期便宜的先用，难题强模型优先（`ftm route --hard`）**；
+一家报错、限流或额度空，自动换下一家并冷却它，流式输出也透传（已出字中途断掉保留已输出、不重答）。
+`GET /v1/models` 能看到 `auto` 和已配置的模型；可选本地令牌（config.json 里 `router.token`，配了才验）。
+
+省钱看板（`ftm web`，示例为假数据）：
+
+```text
+本月已省（估算）  $12.40        调用次数 128 · 免费占比 92% · 快过期额度 9.5 USD
+选家日志  12-27 10:42 [easy] 示例平台甲（快过期先用）2000 token 估算省 $0.0040
+```
+
+省钱口径写明是估算：省钱 = 若走付费参照价本应花的钱 − 实际花的钱，免费额度记为全省。
+参照价默认 $0.002/千 token，可在 config.json 的 `router.reference_price_per_1k_tokens` 改；
+各家实际单价填条目的 `price_per_1k_tokens`（不填按免费 0）。用量未知时不编造金额。
+
 ## 隐私先说清
 
-默认不联网；密钥只发给它所属的平台、只走 https，重定向到别的域名时自动摘掉密钥；示例全是假数据，没有真实凭据。细节见下方「隐私」。
+默认不联网；密钥只发给它所属的平台、只走 https，重定向到别的域名时自动摘掉密钥；示例全是假数据，没有真实凭据。路由器和看板都只绑 127.0.0.1，日志不打印密钥与请求正文。细节见下方「隐私」。
 
 ## 快速开始
 
@@ -34,6 +60,8 @@ ftm web                    # 本地网页看板 http://127.0.0.1:8765
 ftm ask "你好"              # 流式回答；按难度选平台，失败自动换下一家（需填 model）
 ftm ask --hard "难题"       # 难题优先强模型（tier 3）；--easy 优先便宜/快过期；--no-stream 关流式
 ftm chat                   # 连续对话（流式），上下文自动截断，失败换家不丢，/exit 退出
+ftm route                  # AI 成本路由器代理 http://127.0.0.1:8766/v1（--hard 强模型优先）
+ftm stats --saved          # 省钱估算与选家日志
 ftm stats --week           # 最近 7 天用量小结（stats 看全部）
 ftm pick                   # 下一个用哪个平台
 ftm remind                 # 3 天内过期提醒（remind 7 改成 7 天）
@@ -75,6 +103,7 @@ $ ftm remind
 
 ## 功能
 
+- **AI 成本路由器** `route`：本地 OpenAI 兼容代理（127.0.0.1:8766/v1），工具改 base_url、model 写 auto 即可；快过期免费优先、同到期便宜优先、难题强模型优先（策略可在 config.json 的 `router.strategy` 配 expiry/cheap/strong），失败自动换家、限流冷却、流式透传；每次调用记平台/模型/token/估算省钱，`stats --saved` 与网页看板看省钱统计和选家日志
 - **自动查余额** `sync`：OpenRouter、DeepSeek、硅基流动、月之暗面、阶跃星辰、Novita AI 有公开查余额接口，填了 api_key 就自动同步剩余额度；没有接口的平台如实跳过，不编造数字
 - **直接调用模型** `ask "问题"`：流式输出，走 OpenAI 兼容接口；简单问题优先便宜/小模型（tier 低）和快过期的额度，难题优先强模型（tier 高），`--hard`/`--easy` 可手动指定，`--no-stream` 关流式；没出字就失败自动换下一家，流式中途断掉保留已输出部分不重答
 - **连续对话** `chat`：流式多轮聊天，按难度选平台，失败换家上下文不丢，上下文太长自动截断最旧问答，`/clear` 清空、`/exit` 退出
@@ -101,13 +130,16 @@ $ ftm remind
 | `unit` | 可选，额度单位（如 USD / CNY / token），不填按已知平台推断 |
 | `base_url` | 可选，OpenAI 兼容接口地址；已知平台不用填，Cloudflare 这类带账号 ID 的要自己填 |
 | `provider` | 可选，名字认不出来时手动指定平台（如 `openrouter`） |
+| `price_per_1k_tokens` | 可选，该家实际单价（USD/千 token）；不填按免费 0，省钱估算靠它 |
 | `note` | 可选，备注 |
 
-顶层还有 `webhook_url`：`remind --webhook` 的通知地址，默认空=不发。
+顶层还有 `webhook_url`（`remind --webhook` 的通知地址，默认空=不发）和 `router`（成本路由器配置）：
+`reference_price_per_1k_tokens` 付费参照价（默认 0.002）、`strategy` 选家策略（expiry/cheap/strong）、
+`token` 可选本地令牌（配了客户端请求须带 `Authorization: Bearer <token>`）、`cooldown_seconds` 限流冷却秒数（默认 60）。
 
 ## 隐私
 
-- 默认不联网；只有你主动跑 `sync` / `ask` / `chat` 时，才会带着对应平台的密钥去请求该平台本身；`remind --webhook` 只把提醒文本发到你自己填的 webhook 地址
+- 默认不联网；只有你主动跑 `sync` / `ask` / `chat` / `route` 时，才会带着对应平台的密钥去请求该平台本身；`remind --webhook` 只把提醒文本发到你自己填的 webhook 地址
 - `config.json` 只存在你自己电脑上；密钥只发给它所属的平台，绝不发给第三方
 - 网页看板只绑 127.0.0.1，外网访问不到；表单带随机 token，别的网站跨站提交改不了你的额度
 - 密钥只走 https（本机调试除外），拒绝明文 http 把密钥裸发出去；重定向到别的域名时自动摘掉密钥
@@ -126,6 +158,7 @@ $ ftm remind
 - [x] 本地网页看板（web）
 - [x] 一键安装（install.sh）、连续对话（chat）、过期 webhook 提醒
 - [x] 每周用量小结（stats --week）
+- [x] AI 成本路由器（route 本地代理选家换家 + 省钱估算与选家日志）
 
 ## 参与
 

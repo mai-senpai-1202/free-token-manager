@@ -1,23 +1,30 @@
 {
-  "webhook_url": "",
-  "platforms": [
-    {
-      "name": "示例平台甲",
-      "quota": 2400000,
-      "expires": "2026-12-28",
-      "api_key": "",
-      "model": "",
-      "note": "假数据示例",
-      "tier": 2
+    "platforms": [
+        {
+            "api_key": "",
+            "expires": "2026-12-28",
+            "model": "",
+            "name": "\u793a\u4f8b\u5e73\u53f0\u7532",
+            "note": "\u5047\u6570\u636e\u793a\u4f8b",
+            "price_per_1k_tokens": 0,
+            "quota": 2400000,
+            "tier": 2
+        },
+        {
+            "api_key": "",
+            "expires": null,
+            "model": "",
+            "name": "OpenRouter",
+            "note": "\u628a api_key \u548c model \u586b\u4e0a\uff08\u53ea\u5b58\u672c\u5730\uff09\uff1bsync \u53ef\u81ea\u52a8\u67e5\u4f59\u989d\uff0cask/route \u53ef\u76f4\u63a5\u8c03\u7528\u3002quota \u586b null \u8868\u793a\u672a\u586b\uff0c\u7167\u6837\u80fd\u7528",
+            "quota": null,
+            "tier": 2
+        }
+    ],
+    "router": {
+        "cooldown_seconds": 60,
+        "reference_price_per_1k_tokens": 0.002,
+        "strategy": "expiry",
+        "token": ""
     },
-    {
-      "name": "OpenRouter",
-      "quota": null,
-      "expires": null,
-      "api_key": "",
-      "model": "",
-      "note": "把 api_key 和 model 填上（只存本地）；sync 可自动查余额，ask 可直接调用。quota 填 null 表示未填，ask 照样能用",
-      "tier": 2
-    }
-  ]
+    "webhook_url": ""
 }
