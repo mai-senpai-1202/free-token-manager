@@ -13,12 +13,19 @@
 
 别人省 token 靠少说话。**这个工具直接让你不花钱：先把免费的用完。**
 
+## 隐私先说清
+
+默认不联网；密钥只发给它所属的平台、只走 https，重定向到别的域名时自动摘掉密钥；示例全是假数据，没有真实凭据。细节见下方「隐私」。
+
 ## 快速开始
 
-零第三方依赖，只要 Python 3.8+。一行命令安装（装到 ~/.local/bin，之后直接敲 ftm）：
+零第三方依赖，只要 Python 3.8+。推荐克隆后先看脚本再运行（装到 ~/.local/bin，之后直接敲 ftm）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mai-senpai-1202/free-token-manager/main/install.sh | sh
+git clone https://github.com/mai-senpai-1202/free-token-manager.git
+cd free-token-manager
+# 先看 install.sh 内容确认无误，再运行；或直接 python3 ftm.py
+sh install.sh
 ftm init                   # 生成配置 ~/.config/free-token-manager/config.json
 # 把各平台的 api_key 填进 config.json（只存本地）
 ftm sync                   # 自动查余额（有公开接口的平台）
@@ -35,7 +42,9 @@ ftm update 名称 额度        # 改剩余额度（可再带一个到期日）
 ftm remove 名称            # 删条目
 ```
 
-Windows 没有 sh，一键安装脚本用不了：克隆仓库后直接 `python ftm.py ...`，用法一样。
+也可以一行命令安装：`curl -fsSL https://raw.githubusercontent.com/mai-senpai-1202/free-token-manager/main/install.sh | sh`。注意管道执行无法先审脚本，介意者用上面的克隆方式。
+
+Windows 没有 sh，一键安装脚本用不了：克隆后在仓库目录运行 `py ftm.py list`（或 `python ftm.py list`）；配置在 `%USERPROFILE%\.config\free-token-manager\config.json`。
 
 也可以克隆仓库直接跑 `python3 ftm.py ...`，用法一样。
 
@@ -70,10 +79,10 @@ $ ftm remind
 - **直接调用模型** `ask "问题"`：流式输出，走 OpenAI 兼容接口；简单问题优先便宜/小模型（tier 低）和快过期的额度，难题优先强模型（tier 高），`--hard`/`--easy` 可手动指定，`--no-stream` 关流式；没出字就失败自动换下一家，流式中途断掉保留已输出部分不重答
 - **连续对话** `chat`：流式多轮聊天，按难度选平台，失败换家上下文不丢，上下文太长自动截断最旧问答，`/clear` 清空、`/exit` 退出
 - **用量统计** `stats [--week]`：每次 ask/chat 记录平台、时间和 token 用量（接口没返回 usage 就记未知，不编造）；`--week` 只看最近 7 天小结
-- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1；额度/到期日可直接在页面上改，保存写回 config.json；文件锁保证看板与命令行同时改不互相覆盖
+- **网页看板** `web`：本地网页版看板，只绑 127.0.0.1；额度/到期日可直接在页面上改，保存写回 config.json；文件锁保证看板与命令行同时改不互相覆盖。注意：外网进不来，但同机其他用户或恶意本地程序仍可能访问本机端口，用完关掉，不要长期挂着
 - **额度看板** `list`：按单位分组（USD / CNY / 未标注），同单位才合计，不同单位不强行换算；快过期的排前面并警告
 - **先用快过期的** `pick`：自动推荐下一个该用哪个平台，不让免费额度烂在手里；已过期、没额度的自动跳过
-- **过期提醒** `remind [天数] [--quiet] [--webhook]`：输出 N 天内要过期的额度（默认 3 天）；`--quiet` 没提醒时不输出，适合定时任务；`--webhook` 把提醒发到 config.json 里自填的 `webhook_url`（默认空=不发，填了才发）
+- **过期提醒** `remind [天数] [--quiet] [--webhook]`：输出 N 天内要过期的额度（默认 3 天）；`--quiet` 没提醒时不输出，适合定时任务；`--webhook` 把提醒发到 config.json 里自填的 `webhook_url`（默认空=不发，填了才发）。注意：webhook 会把平台名、剩余额度、到期日发到你填的地址，只填你自己控制的私有频道，不要填公开群/公开频道
 - **维护条目** `add` / `update` / `remove`：加平台、改剩余额度（可顺带改到期日）、删条目，一行命令
 - **平台模板** `init`：预置魔搭、百炼、硅基流动、OpenRouter、Groq、Gemini、DeepSeek、Cerebras、Cloudflare Workers AI、月之暗面、智谱 GLM、阶跃星辰、Novita AI，额度留空，填 api_key 后可自动同步
 
@@ -102,14 +111,14 @@ $ ftm remind
 - `config.json` 只存在你自己电脑上；密钥只发给它所属的平台，绝不发给第三方
 - 网页看板只绑 127.0.0.1，外网访问不到；表单带随机 token，别的网站跨站提交改不了你的额度
 - 密钥只走 https（本机调试除外），拒绝明文 http 把密钥裸发出去；重定向到别的域名时自动摘掉密钥
-- `config.json` 保存时权限收紧为 0600（只有你自己能读），且已写进 `.gitignore`，不会被误提交
+- `config.json` 保存时权限收紧为 0600（只有你自己能读），且已写进 `.gitignore`，不会被误提交。注意：config.json 里的 api_key 是明文存储（未加密），0600 只防同机其他用户读取；整机备份、网盘同步、把配置发给别人都会带走密钥，不要把 config.json 放进同步目录或公开仓库
 
 ## 说明
 
-各平台免费额度的具体数字和规则以官网为准，本项目不编造赠送数字，模板里额度一律留空。2026-12-26 核查：Cerebras 现为需绑支付方式的一次性试用、非长期免费层，DeepSeek 官方未公布新人赠额，模板备注里已标明。
+各平台免费额度的具体数字和规则以官网为准，本项目不编造赠送数字，模板里额度一律留空。模板备注带规则核查日期（格式「规则核查：YYYY-MM-DD，以官网为准」）。2026-12-26 核查：Cerebras 现为需绑支付方式的一次性试用、非长期免费层，DeepSeek 官方未公布新人赠额，模板备注里已标明。
 有查余额接口的平台用 `sync` 自动同步；没有接口的平台靠手动维护（`update` 一行命令）。
 
-## 路线图
+## 路线图（已完成打勾）
 
 - [x] 按任务难度选模型：tier 字段 + 简单优先便宜/快过期、难题优先强模型（--hard/--easy 可覆盖）
 - [x] 能查额度的平台自动同步（sync）
