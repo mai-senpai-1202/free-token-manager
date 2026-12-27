@@ -103,7 +103,7 @@ $ ftm remind
 
 ## 功能
 
-- **AI 成本路由器** `route`：本地 OpenAI 兼容代理（127.0.0.1:8766/v1），工具改 base_url、model 写 auto 即可；快过期免费优先、同到期便宜优先、难题强模型优先（策略可在 config.json 的 `router.strategy` 配 expiry/cheap/strong），失败自动换家、限流冷却、流式透传；每次调用记平台/模型/token/估算省钱，`stats --saved` 与网页看板看省钱统计和选家日志
+- **AI 成本路由器** `route`：本地 OpenAI 兼容代理（127.0.0.1:8766/v1），工具改 base_url、model 写 auto 即可；快过期免费优先、同到期便宜优先、难题强模型优先（策略可在 config.json 的 `router.strategy` 配 expiry/cheap/strong），失败自动换家（同一提示词会发给下一家）、限流冷却、流式透传；每次调用记平台/模型/token/估算省钱，`stats --saved` 与网页看板看省钱统计和选家日志
 - **自动查余额** `sync`：OpenRouter、DeepSeek、硅基流动、月之暗面、阶跃星辰、Novita AI 有公开查余额接口，填了 api_key 就自动同步剩余额度；没有接口的平台如实跳过，不编造数字
 - **直接调用模型** `ask "问题"`：流式输出，走 OpenAI 兼容接口；简单问题优先便宜/小模型（tier 低）和快过期的额度，难题优先强模型（tier 高），`--hard`/`--easy` 可手动指定，`--no-stream` 关流式；没出字就失败自动换下一家，流式中途断掉保留已输出部分不重答
 - **连续对话** `chat`：流式多轮聊天，按难度选平台，失败换家上下文不丢，上下文太长自动截断最旧问答，`/clear` 清空、`/exit` 退出

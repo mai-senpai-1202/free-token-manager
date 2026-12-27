@@ -560,9 +560,11 @@ class _StripAuthRedirect(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None and \
-                urllib.parse.urlparse(newurl).netloc != \
-                urllib.parse.urlparse(req.full_url).netloc:
+        if new_req is not None and (
+                urllib.parse.urlparse(newurl).netloc !=
+                urllib.parse.urlparse(req.full_url).netloc or
+                (urllib.parse.urlparse(req.full_url).scheme == "https" and
+                 urllib.parse.urlparse(newurl).scheme != "https")):
             new_req.remove_header("Authorization")
         return new_req
 
@@ -614,6 +616,10 @@ def parse_sse_line(line):
         if isinstance(delta, dict) and isinstance(delta.get("content"), str):
             text = delta["content"]
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+    if choices and isinstance(choices[0], dict):
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        if isinstance(delta, dict) and delta.get("tool_calls"):
+            usage = dict(usage or {}, _tool_calls=delta["tool_calls"])
     return (text, usage)
 
 
@@ -1207,6 +1213,13 @@ def make_route_server(port=8766, path=CONFIG, fetcher=upstream_post,
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
             return host in ("127.0.0.1", "localhost", "[::1]")
 
+        def _origin_ok(self):
+            origin = self.headers.get("Origin") or ""
+            if not origin:
+                return True
+            host = urllib.parse.urlparse(origin).hostname or ""
+            return host in ("127.0.0.1", "localhost", "::1")
+
         def _token_ok(self, data):
             token = str((data.get("router") or {}).get("token") or "")
             if not token:
@@ -1215,7 +1228,7 @@ def make_route_server(port=8766, path=CONFIG, fetcher=upstream_post,
             return secrets.compare_digest(auth, f"Bearer {token}")
 
         def do_GET(self):
-            if not self._host_ok():
+            if not self._host_ok() or not self._origin_ok():
                 self._send_json({"error": {"message": "forbidden"}}, 403)
                 return
             route = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
@@ -1244,7 +1257,7 @@ def make_route_server(port=8766, path=CONFIG, fetcher=upstream_post,
                 self._send_json({"error": {"message": "not found"}}, 404)
 
         def do_POST(self):
-            if not self._host_ok():
+            if not self._host_ok() or not self._origin_ok():
                 self._send_json({"error": {"message": "forbidden"}}, 403)
                 return
             route = urllib.parse.urlparse(self.path).path.rstrip("/")
@@ -1323,7 +1336,8 @@ def make_route_server(port=8766, path=CONFIG, fetcher=upstream_post,
                         chunk = {"id": "chatcmpl-ftm", "object": "chat.completion.chunk",
                                  "model": e["model"],
                                  "choices": [{"index": 0,
-                                              "delta": {"content": text},
+                                              "delta": dict({"content": text},
+                                                            **({"tool_calls": usage.pop("_tool_calls")} if isinstance(usage, dict) and usage.get("_tool_calls") else {})),
                                               "finish_reason": None}]}
                         self.wfile.write(
                             f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
@@ -1667,8 +1681,15 @@ def cmd_web(port=8765, path=CONFIG):
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
             return host in ("127.0.0.1", "localhost", "[::1]")
 
+        def _origin_ok(self):
+            origin = self.headers.get("Origin") or ""
+            if not origin:
+                return True
+            host = urllib.parse.urlparse(origin).hostname or ""
+            return host in ("127.0.0.1", "localhost", "::1")
+
         def do_GET(self):
-            if not self._host_ok():
+            if not self._host_ok() or not self._origin_ok():
                 self._send("forbidden", 403)
                 return
             if urllib.parse.urlparse(self.path).path != "/":
@@ -1680,7 +1701,7 @@ def cmd_web(port=8765, path=CONFIG):
                 self._send(html.escape(str(exc)), 500)
 
         def do_POST(self):
-            if not self._host_ok():
+            if not self._host_ok() or not self._origin_ok():
                 self._send("forbidden", 403)
                 return
             try:

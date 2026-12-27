@@ -43,7 +43,7 @@ ftm route                  # local OpenAI-compatible proxy on 127.0.0.1
 ```
 
 - **Selection**: soonest-to-expire credits first; ties go to the cheaper model. Hard-question mode prefers strong models (high `tier`).
-- **Failover**: if a platform fails before producing output, the next one is tried automatically. If a stream dies mid-answer, partial output is kept instead of re-answering. Rate-limited or empty platforms are skipped and cooled down.
+- **Failover**: if a platform fails before producing output, the next one is tried automatically. If a stream dies mid-answer, partial output is kept instead of re-answering. Note: on failure the same prompt is sent to the next platform. Rate-limited or empty platforms are skipped and cooled down.
 - **Accounting**: every call records platform, model, time and token usage (unknown when the API returns no usage — never faked). `sync` reconciles against real balances.
 - **Savings dashboard**: estimated savings = what the same tokens would have cost on your default paid model − what you actually paid. The estimate and its unit prices are shown and editable; per-platform prices are built-in estimates (check provider sites); it is an estimate, not a bill.
 
