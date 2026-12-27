@@ -586,3 +586,21 @@ class TestV060(unittest.TestCase):
         with self.assertRaises(ftm.ConfigError):
             ftm.load(path)
         self.assertIn("Cerebras", ftm.TEMPLATE_NOTES)
+
+    def test_web_dash_expires_does_not_poison_config(self):
+        # 网页看板到期日填 "-" 应存 null；旧版原样存 "-" 会让之后每次 load 报错
+        data = {"platforms": [{"name": "甲", "quota": 1, "expires": "2027-01-01"}]}
+        ftm.apply_web_update(data, {"idx": ["0"], "quota": ["5"], "expires": ["-"]})
+        self.assertIsNone(data["platforms"][0]["expires"])
+        path = make_config(data["platforms"])
+        self.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        self.assertIsNone(ftm.load(path)["platforms"][0]["expires"])
+        # 已经被旧版写坏的配置读时救回；非补零日期统一成 YYYY-MM-DD
+        path2 = make_config([{"name": "乙", "quota": 1, "expires": "-"}])
+        self.addCleanup(lambda: os.path.exists(path2) and os.unlink(path2))
+        self.assertIsNone(ftm.load(path2)["platforms"][0]["expires"])
+        data2 = {"platforms": [{"name": "丙", "quota": 1, "expires": None}]}
+        ftm.apply_web_update(data2, {"idx": ["0"], "quota": ["1"], "expires": ["2027-1-5"]})
+        self.assertEqual(data2["platforms"][0]["expires"], "2027-01-05")
+
+

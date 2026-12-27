@@ -35,7 +35,7 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 
 
 try:
@@ -218,6 +218,8 @@ def _validate_config(data, path):
                               or not math.isfinite(q) or q < 0):
             raise ConfigError(f"{where} 的 quota 应该是非负数字或 null，收到 {q!r}。")
         exp = e.get("expires")
+        if exp == "-":  # 旧版网页看板曾把 "-" 原样存入，读时按未知处理救回配置
+            e["expires"] = exp = None
         if exp is not None:
             if not isinstance(exp, str):
                 raise ConfigError(f"{where} 的 expires 应该是 YYYY-MM-DD 或 null。")
@@ -396,38 +398,41 @@ def cmd_list(path=CONFIG, today=None):
 
 def cmd_add(name, quota, expires, path=CONFIG):
     q = parse_quota(quota)
-    parse_date(expires)  # 校验格式
+    parsed = parse_date(expires)  # 校验格式并统一成 YYYY-MM-DD
+    expires_iso = parsed.isoformat() if parsed else None
     def mutate(data):
         if any(e.get("name") == name for e in data["platforms"]):
             return False
         data["platforms"].append({"name": name, "quota": q,
-                                  "expires": None if expires == "-" else expires,
+                                  "expires": expires_iso,
                                   "api_key": "", "model": "", "tier": 2, "note": ""})
         return True
     if not update_config(path, mutate):
         print(f"「{name}」已存在，用 update 改额度。")
         return 1
-    print(f"已添加 {name}：额度 {fmt_amount(q)}，到期 {expires}")
+    print(f"已添加 {name}：额度 {fmt_amount(q)}，到期 {expires_iso or '-'}")
     return 0
 
 
 def cmd_update(name, quota, path=CONFIG, expires=None):
     q = parse_quota(quota)
+    expires_iso = None
     if expires is not None:
-        parse_date(expires)  # 校验格式
+        parsed = parse_date(expires)  # 校验格式并统一成 YYYY-MM-DD
+        expires_iso = parsed.isoformat() if parsed else None
     def mutate(data):
         for e in data["platforms"]:
             if e.get("name") == name:
                 e["quota"] = q
                 if expires is not None:
-                    e["expires"] = None if expires == "-" else expires
+                    e["expires"] = expires_iso
                 return True
         return False
     if not update_config(path, mutate):
         print(f"没找到「{name}」，先用 add 添加。")
         return 1
     print(f"已更新 {name}：剩余额度 {fmt_amount(q)}"
-          + (f"，到期 {expires}" if expires is not None else ""))
+          + (f"，到期 {expires_iso or '-'}" if expires is not None else ""))
     return 0
 
 
@@ -1025,10 +1030,8 @@ def apply_web_update(data, form):
     quota_raw = form.get("quota", [""])[0].strip()
     expires_raw = form.get("expires", [""])[0].strip()
     quota = None if quota_raw == "" else parse_quota(quota_raw)
-    expires = None
-    if expires_raw:
-        parse_date(expires_raw)  # 校验格式
-        expires = expires_raw
+    parsed = parse_date(expires_raw) if expires_raw else None
+    expires = parsed.isoformat() if parsed else None  # "-" 与留空都按未知存 null
     rows[idx]["quota"] = quota
     rows[idx]["expires"] = expires
     return rows[idx]
