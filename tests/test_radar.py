@@ -66,6 +66,16 @@ class TestRadar(unittest.TestCase):
         self.assertIn("AI token", html)
         self.assertIn("存储", html)
 
+    def test_pick_ignores_non_ai(self):
+        data = {"platforms": [
+            {"name": "server", "category": "cloud", "quota": 1,
+             "expires": "2026-12-28"},
+            {"name": "ai", "category": "ai_token", "quota": 100,
+             "expires": "2027-06-01"}]}
+        self.assertEqual(ftm.pick(data, TODAY)["name"], "ai")
+        self.assertIsNone(ftm.pick(
+            {"platforms": [data["platforms"][0]]}, TODAY))
+
 
 if __name__ == "__main__":
     unittest.main()

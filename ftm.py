@@ -41,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
@@ -603,10 +603,16 @@ def cmd_remove(name, path=CONFIG):
     return 0
 
 
+def _is_ai(e):
+    return e.get("category", "ai_token") == "ai_token"
+
+
 def pick(data, today=None):
     """先用快过期的：有额度、未过期、到期日最近的优先；都无到期日则额度多的优先。"""
     cands = []
     for e in data["platforms"]:
+        if not _is_ai(e):
+            continue
         q = e.get("quota")
         if not q:  # None 或 0 都跳过
             continue
@@ -847,6 +853,8 @@ def cmd_sync(path=CONFIG, fetcher=fetch_json):
         return 0
     ok = errors = 0
     for e in data["platforms"]:
+        if not _is_ai(e):
+            continue
         state, msg = sync_entry(e, fetcher)
         mark = {"ok": "✓", "skip": "-", "error": "✗"}[state]
         print(f"{mark} {e.get('name','')}：{msg}")
@@ -947,7 +955,7 @@ def ask_candidates(data, today=None, difficulty=None):
     额度未填（None）也算能用——很多免费平台按速率限流、没有余额数字，
     不能因为没填额度就把它们排除；同到期日时已知额度的排前面。"""
     cands = [e for e in data["platforms"]
-             if e.get("api_key") and e.get("model")
+             if _is_ai(e) and e.get("api_key") and e.get("model")
              and e.get("quota") != 0
              and (days_left(e, today) is None or days_left(e, today) >= 0)]
     def expiry_key(e):
@@ -1199,7 +1207,7 @@ def route_candidates(data, today=None, difficulty=None, now=None):
     strategy=cheap：便宜优先，同价快过期优先。冷却中的平台跳过；
     全部在冷却时不跳过（宁可试一家也不直接报错）。"""
     cands = [e for e in data["platforms"]
-             if e.get("api_key") and e.get("model")
+             if _is_ai(e) and e.get("api_key") and e.get("model")
              and e.get("quota") != 0
              and (days_left(e, today) is None or days_left(e, today) >= 0)]
     now = now if now is not None else datetime.now().timestamp()

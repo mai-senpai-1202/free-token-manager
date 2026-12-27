@@ -49,6 +49,24 @@ ftm route                  # local OpenAI-compatible proxy on 127.0.0.1
 
 (Example numbers in screenshots are fake data.)
 
+## Free-quota radar for every category
+
+Not just AI tokens: track free tiers and expiry dates across seven categories — `ai_token`, `cloud`, `storage`, `domain_cert`, `subscription`, `api_quota`, and `other`. `ftm radar` lists everything by urgency (expired first, then within 3 / 7 / 30 days).
+
+- **Templates**: 16 built-in templates (ModelScope, Bailian, OpenRouter, Groq, Gemini; AWS, Azure, Oracle Cloud, Cloudflare, GitHub Codespaces, GitHub Actions minutes; Google Drive, iCloud; Amap, QWeather; generic subscriptions). Templates never prefill quota numbers — always check the provider's official console. When adding one, you only fill in the expiry date and remaining quota.
+
+```bash
+ftm templates
+ftm add-template OpenRouter 2027-06-30 9.5
+ftm add --category cloud "My server" 1 2027-06-21
+ftm radar --category cloud
+ftm export-ics radar.ics
+```
+
+- **Expiry reminders**: `export-ics` writes a calendar file with reminders 30, 7, 3, and 1 day before expiry, ready to import into your phone calendar.
+- **Dashboard**: the web dashboard groups entries by category.
+- **Migration**: existing configs are migrated automatically; old entries without a category are treated as `ai_token`.
+
 ## Features
 
 - **Auto balance check** `sync`: platforms with a public balance API sync automatically; others are skipped honestly, no invented numbers.
