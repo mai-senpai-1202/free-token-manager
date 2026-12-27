@@ -1389,7 +1389,8 @@ def cmd_route(port=8766, path=CONFIG, hard=False):
     if not str((data.get("router") or {}).get("token") or ""):
         def _gen(d):
             d.setdefault("router", {})["token"] = secrets.token_urlsafe(24)
-        data = update_config(path, _gen)
+        update_config(path, _gen)
+        data = load(path)
         print("已自动生成本地令牌 router.token，客户端 api_key 填这个令牌。")
     if not route_candidates(data):
         print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model。")
