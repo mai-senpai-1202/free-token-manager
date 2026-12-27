@@ -47,7 +47,7 @@ ftm route                  # local OpenAI-compatible proxy on 127.0.0.1
 - **Accounting**: every call records platform, model, time and token usage (unknown when the API returns no usage — never faked). `sync` reconciles against real balances.
 - **Savings dashboard**: estimated savings = what the same tokens would have cost on your default paid model − what you actually paid. The estimate and its unit prices are shown and editable; per-platform prices are built-in estimates (check provider sites); it is an estimate, not a bill.
 
-(Example numbers in screenshots are fake data.)
+(Example numbers are fake data.)
 
 ## Free-quota radar for every category
 
