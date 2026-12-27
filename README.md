@@ -26,7 +26,7 @@ ftm stats --saved   # 看估算省了多少钱、每次选了哪家
 任何支持 OpenAI 接口的工具，把 `base_url` 改成 `http://127.0.0.1:8766/v1`、`model` 写 `auto` 就行。
 路由器自己挑：**快过期的免费额度先用，同到期便宜的先用，难题强模型优先（`ftm route --hard`）**；
 一家报错、限流或额度空，自动换下一家并冷却它，流式输出也透传（已出字中途断掉保留已输出、不重答）。
-`GET /v1/models` 能看到 `auto` 和已配置的模型；可选本地令牌（config.json 里 `router.token`，配了才验）。
+`GET /v1/models` 能看到 `auto` 和已配置的模型；首次运行自动生成本地令牌 `router.token`，客户端 `api_key` 填这个令牌。
 
 省钱看板（`ftm web`，示例为假数据）：
 
@@ -37,7 +37,7 @@ ftm stats --saved   # 看估算省了多少钱、每次选了哪家
 
 省钱口径写明是估算：省钱 = 若走付费参照价本应花的钱 − 实际花的钱，免费额度记为全省。
 参照价默认 $0.002/千 token，可在 config.json 的 `router.reference_price_per_1k_tokens` 改；
-各家实际单价填条目的 `price_per_1k_tokens`（不填按免费 0）。用量未知时不编造金额。
+各家实际单价填条目的 `price_per_1k_tokens`（不填按免费 0）；单价为内置估算、来源以官网为准，省钱为估算不当真账单。用量未知时不编造金额。
 
 ## 隐私先说清
 

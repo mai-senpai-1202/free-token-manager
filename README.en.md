@@ -38,15 +38,14 @@ On Windows there is no `sh`: clone the repo and run `py ftm.py list` (or `python
 Point any OpenAI-compatible client at the local router and it picks the platform for you — no code changes beyond `base_url`:
 
 ```bash
-ftm route                  # local OpenAI-compatible proxy http://127.0.0.1:8766/v1
-# then set your client's base_url to http://127.0.0.1:8766/v1 and model to auto
-# optional local token: set router.token in config.json to require a Bearer token
+ftm route                  # local OpenAI-compatible proxy on 127.0.0.1
+# set base_url to http://127.0.0.1:8766/v1 and api_key to the generated router.token
 ```
 
 - **Selection**: soonest-to-expire credits first; ties go to the cheaper model. Hard-question mode prefers strong models (high `tier`).
 - **Failover**: if a platform fails before producing output, the next one is tried automatically. If a stream dies mid-answer, partial output is kept instead of re-answering. Rate-limited or empty platforms are skipped and cooled down.
 - **Accounting**: every call records platform, model, time and token usage (unknown when the API returns no usage — never faked). `sync` reconciles against real balances.
-- **Savings dashboard**: estimated savings = what the same tokens would have cost on your default paid model − what you actually paid. The estimate and its unit prices are shown and editable; it is an estimate, not a bill.
+- **Savings dashboard**: estimated savings = what the same tokens would have cost on your default paid model − what you actually paid. The estimate and its unit prices are shown and editable; per-platform prices are built-in estimates (check provider sites); it is an estimate, not a bill.
 
 (Example numbers in screenshots are fake data.)
 

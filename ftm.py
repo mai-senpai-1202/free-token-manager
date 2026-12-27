@@ -1102,7 +1102,7 @@ def _cooldown_seconds(data):
 def _maybe_cooldown(data, entry, status, message):
     """限流（429）或额度用完类错误：冷却一段时间，期间选家跳过它。"""
     text = str(message or "").lower()
-    if status == 429 or any(k in text for k in
+    if status in (402, 403, 429) or any(k in text for k in
                             ("rate limit", "quota", "insufficient", "额度", "限流")):
         _ROUTE_COOLDOWN[entry.get("name")] = \
             datetime.now().timestamp() + _cooldown_seconds(data)
@@ -1372,6 +1372,11 @@ def cmd_route(port=8766, path=CONFIG, hard=False):
         print(f"端口不对：{port}，应在 1-65535 之间。")
         return 2
     data = load(path)
+    if not str((data.get("router") or {}).get("token") or ""):
+        def _gen(d):
+            d.setdefault("router", {})["token"] = secrets.token_urlsafe(24)
+        data = update_config(path, _gen)
+        print("已自动生成本地令牌 router.token，客户端 api_key 填这个令牌。")
     if not route_candidates(data):
         print("没有能调用的平台：请在 config.json 里给至少一个平台填 api_key 和 model。")
         return 1
@@ -1419,7 +1424,7 @@ def cmd_stats(path=CONFIG, week=False, today=None, saved=False):
               f"共 {s['calls']} 次调用、{s['total_tokens']} token）")
         print(f"口径：省钱 = 若走付费参照价 ${reference_price(data)}/千 token "
               "本应花的钱 - 实际花的钱；免费额度记为全省。只是估算，"
-              "参照价可在 config.json 的 router.reference_price_per_1k_tokens 改，"
+              "参照价可在 config.json 的 router.reference_price_per_1k_tokens 改，各平台单价为内置估算、来源以官网为准，省钱为估算不当真账单，"
               "各家实际单价填 price_per_1k_tokens（不填按免费 0）。")
         if s["route_log"]:
             print("\n选家日志（最近 20 条）：")
