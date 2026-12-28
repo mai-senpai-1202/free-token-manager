@@ -57,6 +57,14 @@ class TestRadar(unittest.TestCase):
         for d in (30, 7, 3, 1):
             self.assertIn(f"TRIGGER:-P{d}D", ics)
 
+    def test_ics_escapes_special_chars_in_name(self):
+        ics = ftm.export_ics_text(
+            [{"name": "A,B;C\\D\nE", "expires": "2027-01-01"}])
+        self.assertIn(r"SUMMARY:A\,B\;C\\D\nE 免费额度到期", ics)
+        # 原始换行不能出现在名称里，否则会截断 ICS 行
+        for line in ics.split("\r\n"):
+            self.assertNotEqual(line, "E 免费额度到期")
+
     def test_grouping_and_dashboard_category(self):
         entries = [ftm.radar_template_entry("Groq", "2027-01-01"),
                    ftm.radar_template_entry("iCloud", "2027-02-01")]

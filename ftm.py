@@ -41,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
@@ -181,6 +181,12 @@ def group_by_category(entries):
         groups.setdefault(e.get("category", "other"), []).append(e)
     return groups
 
+def _ics_escape(text):
+    # RFC 5545 TEXT 转义：反斜杠、分号、逗号、换行，否则名称带这些字符会写坏 .ics
+    return (str(text).replace("\\", "\\\\").replace(";", "\\;")
+            .replace(",", "\\,").replace("\r\n", "\\n")
+            .replace("\n", "\\n").replace("\r", "\\n"))
+
 def export_ics_text(entries, remind_days=(30, 7, 3, 1)):
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//free-token-manager//radar//CN"]
     for e in entries:
@@ -188,11 +194,12 @@ def export_ics_text(entries, remind_days=(30, 7, 3, 1)):
         if not exp:
             continue
         d = date.fromisoformat(exp)
-        lines += ["BEGIN:VEVENT", f"UID:{e['name']}-{exp}@free-token-manager",
-                  f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"SUMMARY:{e['name']} 免费额度到期"]
+        name = _ics_escape(e["name"])
+        lines += ["BEGIN:VEVENT", f"UID:{name}-{exp}@free-token-manager",
+                  f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"SUMMARY:{name} 免费额度到期"]
         for r in remind_days:
             lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"TRIGGER:-P{r}D",
-                      f"DESCRIPTION:{e['name']} {r}天后到期", "END:VALARM"]
+                      f"DESCRIPTION:{name} {r}天后到期", "END:VALARM"]
         lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"
