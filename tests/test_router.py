@@ -6,7 +6,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import ftm
@@ -150,9 +150,12 @@ class TestRouteServer(unittest.TestCase):
         fd, self.path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         os.unlink(self.path)
+        # 服务器按真实今天选家，到期日必须相对今天算，写死日期会过期成时间炸弹
+        soon = (date.today() + timedelta(days=1)).isoformat()
+        far = (date.today() + timedelta(days=180)).isoformat()
         ftm.save({"router": {"token": "local-secret"},
-                  "platforms": [entry("甲", "2026-12-28"),
-                                entry("乙", "2027-06-01")]}, self.path)
+                  "platforms": [entry("甲", soon),
+                                entry("乙", far)]}, self.path)
 
         def fetcher(e, payload):
             if e["name"] == "甲":

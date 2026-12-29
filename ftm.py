@@ -41,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.2"
+VERSION = "0.8.3"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
