@@ -2,7 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import ftm
@@ -64,6 +64,14 @@ class TestRadar(unittest.TestCase):
         # 原始换行不能出现在名称里，否则会截断 ICS 行
         for line in ics.split("\r\n"):
             self.assertNotEqual(line, "E 免费额度到期")
+
+    def test_ics_has_dtstamp(self):
+        # RFC 5545 要求每个 VEVENT 带 DTSTAMP，缺了部分日历应用拒绝导入
+        ics = ftm.export_ics_text(
+            [{"name": "甲", "expires": "2027-01-01"},
+             {"name": "乙", "expires": "2027-02-01"}],
+            now=datetime(2026, 12, 30, 2, 51, 41, tzinfo=timezone.utc))
+        self.assertEqual(ics.count("DTSTAMP:20261230T025141Z"), 2)
 
     def test_grouping_and_dashboard_category(self):
         entries = [ftm.radar_template_entry("Groq", "2027-01-01"),
