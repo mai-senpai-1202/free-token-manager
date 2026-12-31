@@ -73,6 +73,15 @@ class TestRadar(unittest.TestCase):
             now=datetime(2026, 12, 30, 2, 51, 41, tzinfo=timezone.utc))
         self.assertEqual(ics.count("DTSTAMP:20261230T025141Z"), 2)
 
+    def test_ics_folds_long_lines(self):
+        # RFC 5545：物理行 <= 75 字节，长中文名要折行且展开后内容完整
+        name = "示例平台" * 20
+        ics = ftm.export_ics_text([{"name": name, "expires": "2027-01-01"}])
+        for line in ics.split("\r\n"):
+            self.assertLessEqual(len(line.encode("utf-8")), 75)
+        unfolded = ics.replace("\r\n ", "")
+        self.assertIn(f"SUMMARY:{name} 免费额度到期", unfolded)
+
     def test_grouping_and_dashboard_category(self):
         entries = [ftm.radar_template_entry("Groq", "2027-01-01"),
                    ftm.radar_template_entry("iCloud", "2027-02-01")]

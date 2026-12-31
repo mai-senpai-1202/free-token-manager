@@ -41,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
@@ -129,11 +129,13 @@ TEMPLATES = [
     "智谱 GLM",
     "StepFun 阶跃星辰",
     "Novita AI",
+    "Cohere",
 ]
 
 TEMPLATE_NOTES = {
     "Cerebras": "2026-12-26 核查：一次性试用（需绑支付方式），非长期免费层，以官网为准",
     "DeepSeek": "2026-12-26 核查：官方未公布新人赠额，以账号实际赠送余额为准",
+    "Cohere": "2026-12-31 核查：官方 Trial key 免费但限量，仅供测试、不可用于生产/商业，以官网为准",
 }
 
 # 已知平台的接口信息。balance_url 为公开的查余额接口（没有的平台留空，
@@ -187,6 +189,19 @@ def _ics_escape(text):
             .replace(",", "\\,").replace("\r\n", "\\n")
             .replace("\n", "\\n").replace("\r", "\\n"))
 
+def _ics_fold(line):
+    # RFC 5545：物理行不得超过 75 字节，长行以 CRLF + 空格折行；
+    # 按字符累加字节数，不截断多字节 UTF-8 字符
+    chunks, cur, limit = [], "", 75
+    for ch in line:
+        n = len(ch.encode("utf-8"))
+        if len(cur.encode("utf-8")) + n > limit:
+            chunks.append(cur)
+            cur, limit = " ", 75
+        cur += ch
+    chunks.append(cur)
+    return "\r\n".join(chunks)
+
 def export_ics_text(entries, remind_days=(30, 7, 3, 1), now=None):
     # DTSTAMP 是 RFC 5545 对 VEVENT 的必填项，缺了部分日历应用会拒绝导入
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
@@ -205,7 +220,7 @@ def export_ics_text(entries, remind_days=(30, 7, 3, 1), now=None):
                       f"DESCRIPTION:{name} {r}天后到期", "END:VALARM"]
         lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
-    return "\r\n".join(lines) + "\r\n"
+    return "\r\n".join(_ics_fold(l) for l in lines) + "\r\n"
 
 def cmd_templates():
     for cat, name, unit, reset, console in RADAR_TEMPLATES:
