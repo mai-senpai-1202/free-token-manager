@@ -604,3 +604,11 @@ class TestV060(unittest.TestCase):
         self.assertEqual(data2["platforms"][0]["expires"], "2027-01-05")
 
 
+
+class TestTemplates(unittest.TestCase):
+    def test_every_template_is_recognized_provider(self):
+        # 模板加了新平台却没补 PROVIDERS 时 ask/route 会认不出，防再漏（如 Cohere）
+        for name in ftm.TEMPLATES:
+            self.assertIsNotNone(ftm.provider_of({"name": name}), name)
+        self.assertEqual(ftm.PROVIDERS["cohere"]["base_url"],
+                         "https://api.cohere.ai/compatibility/v1")

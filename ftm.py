@@ -41,7 +41,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 
 # 省钱估算的付费参照价（USD / 每 1000 token）：只是估算口径，可在
 # config.json 顶层 router.reference_price_per_1k_tokens 改成你自己的参照。
@@ -297,6 +297,8 @@ PROVIDERS = {
     "novita": {"keywords": ["novita"],
                "balance_url": "https://api.novita.ai/openapi/v1/billing/balance/detail",
                "base_url": "https://api.novita.ai/openai/v1", "unit": "USD"},
+    "cohere": {"keywords": ["cohere"], "balance_url": "",
+               "base_url": "https://api.cohere.ai/compatibility/v1", "unit": ""},
     # Cloudflare Workers AI 的接口地址带账号 ID，没有统一地址：
     # 认出平台是为了给清楚提示，base_url 需用户按自己账号填。
     "cloudflare": {"keywords": ["cloudflare"], "balance_url": "",
