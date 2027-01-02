@@ -612,3 +612,12 @@ class TestTemplates(unittest.TestCase):
             self.assertIsNotNone(ftm.provider_of({"name": name}), name)
         self.assertEqual(ftm.PROVIDERS["cohere"]["base_url"],
                          "https://api.cohere.ai/compatibility/v1")
+
+    def test_english_readme_lists_every_template(self):
+        # 中英文 README 模板名单防脱节（英文版曾漏 Cohere）
+        here = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(here, "..", "README.en.md"), encoding="utf-8") as f:
+            en = f.read()
+        for name in ftm.TEMPLATES:
+            keywords = ftm.PROVIDERS[ftm.provider_of({"name": name})]["keywords"]
+            self.assertTrue(any(k.lower() in en.lower() for k in keywords), name)

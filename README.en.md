@@ -69,6 +69,7 @@ ftm export-ics radar.ics
 
 ## Features
 
+- **Platform templates** `init`: prefilled with ModelScope, Bailian, SiliconFlow, OpenRouter, Groq, Gemini, DeepSeek, Cerebras, Cloudflare Workers AI, Moonshot, Zhipu GLM, StepFun, Novita AI, and Cohere; quotas left blank for you to fill from your own account
 - **Auto balance check** `sync`: platforms with a public balance API sync automatically; others are skipped honestly, no invented numbers.
 - **Ask / chat** `ask`, `chat`: streaming, difficulty-based routing, failover without losing context.
 - **Usage stats** `stats [--week]`: per-platform, per-week summaries.
@@ -85,7 +86,7 @@ ftm export-ics radar.ics
 
 ## Notes
 
-Free-credit rules change often; each provider's own site is authoritative. Template quotas are left blank and notes carry a check date.
+Free-credit rules change often; each provider's own site is authoritative. Template quotas are left blank and notes carry a check date. Checked 2026-12-26: Cerebras is now a one-time trial requiring a payment method, not a long-term free tier; DeepSeek publishes no signup grant. Checked 2026-12-31: Cohere Trial keys are free but rate-limited, for testing only, not production/commercial use.
 
 ## License
 

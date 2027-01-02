@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2027-01-02 · v0.8.7（英文 README 同步 + 示例配置日期更新）
+
+- 英文 README 补上 `init` 平台模板名单（此前漏了 Cohere 等，与中文版不一致），并同步 Cerebras/DeepSeek/Cohere 规则核查备注
+- `config.example.json` 示例到期日更新为 2027-12-31（旧示例日期已过期，照抄会一装就报过期）
+- 模板核查（2027-01-02）：Mistral 免费 API、GitHub Models、Hugging Face 免费推理额度均已取消，未加入模板，避免误导
+- 单元测试增至 81 个（新增：英文 README 必须包含全部模板平台名，防中英文名单再脱节）
+
 ## 2027-01-01 · v0.8.6（Cohere 补接口地址 + README 同步）
 
 - 修复：模板里的 Cohere 此前没有对应的接口地址，`ask`/`chat`/`route` 认不出它；补上官方 OpenAI 兼容地址（2027-01-01 核查 Cohere 官方文档），填 api_key 和 model 即可用，`sync` 无公开查余额接口仍如实跳过
